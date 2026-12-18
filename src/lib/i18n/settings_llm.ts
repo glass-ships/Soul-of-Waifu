@@ -51,6 +51,7 @@ export interface SettingsLlmTranslations {
     maxTokensTooltip: string;
     reasoningLabel: string;
     reasoningTooltip: string;
+    endpointSamplers: string;
     reasoningOff: string;
     reasoningLow: string;
     reasoningMedium: string;
@@ -94,6 +95,17 @@ export interface SettingsLlmTranslations {
     flashTooltip: string;
     thinkLabel: string;
     reasoningTooltip: string;
+    settingsChanged: string;
+    runningArgs: string;
+    lastRequestLabel: string;
+    tokenUnit: string;
+    promptRate: string;
+    generationRate: string;
+    firstTokenLabel: string;
+    msUnit: string;
+    valueCacheLabel: string;
+    autoValueCache: string;
+    microBatchLabel: string;
     restartTitle: string;
     restartServerBtn: string;
     restartServerTip: string;
@@ -119,6 +131,8 @@ export interface SettingsLlmTranslations {
     gpuTooltip: string;
     moeLabel: string;
     moeTooltip: string;
+    moeCacheMibTooltip: string;
+    moeCacheCpuShareTooltip: string;
     batchLabel: string;
     batchTooltip: string;
     threadsLabel: string;
@@ -169,6 +183,14 @@ export interface SettingsLlmTranslations {
     resetTooltip: string;
     resetDone: string;
     minPSection: string;
+    adaptiveTip: string;
+    adaptiveTargetLabel: string;
+    adaptiveTargetTip: string;
+    adaptiveDecayLabel: string;
+    adaptiveDecayTip: string;
+    sigmaTip: string;
+    sigmaLabel: string;
+    sigmaValueTip: string;
     minPLabel: string;
     minPTooltip: string;
     tempSection: string;
@@ -188,6 +210,11 @@ export interface SettingsLlmTranslations {
     dryBaseTooltip: string;
     dryLenLabel: string;
     dryLenTooltip: string;
+    penaltyStrength: string;
+    topKTip: string;
+    repeatTip: string;
+    repeatWindowTip: string;
+    dryWindowTip: string;
   };
   engine: {
     toastTitle: string;
@@ -263,6 +290,7 @@ export const ruSettingsLlm: SettingsLlmTranslations = {
     maxTokensTooltip: 'Максимальная длина ответа модели. Увеличьте этот параметр, если используете reasoning-модели (DeepSeek R1, OpenAI o1), так как внутренние размышления также учитываются в этом лимите.',
     reasoningLabel: 'Глубина рассуждений',
     reasoningTooltip: 'Управляет объемом внутреннего мыслительного процесса моделей перед генерацией ответа. Применяется к OpenAI o-series/GPT-5, Claude thinking, Gemini, DeepSeek R1, Grok. Для локальных моделей через llama.cpp задаёт бюджет рассуждений сервера (--reasoning-budget).',
+    endpointSamplers: 'Использовать сэмплеры сервера для Local LLM и Open AI API (включая совместимые серверы)',
     reasoningOff: 'Отключено (Off)',
     reasoningLow: 'Низкая (Low)',
     reasoningMedium: 'Средняя (Medium)',
@@ -271,7 +299,7 @@ export const ruSettingsLlm: SettingsLlmTranslations = {
     tempLabel: 'Температура',
     temperatureTooltip: 'От 0.0 до 2.0. Чем выше значение, тем более креативным и неожиданным становится текст.',
     topPLabel: 'Top-P',
-    topPTooltip: 'От 0.0 до 1.0. Базовый сэмплер. Установите 1.0, если используете Min-P в расширенных настройках.',
+    topPTooltip: 'Top-P ограничивает суммарную вероятность вариантов. При 1 этот фильтр выключен. Min-P работает и при меньших значениях, но выбор может стать слишком узким.',
     penalties: 'ШТРАФЫ ЗА ПОВТОРЫ',
     freqLabel: 'Штраф за частоту',
     freqTooltip: 'От 0.0 до 2.0. Штрафует слова пропорционально их частоте в тексте. Способствует разнообразию словарного запаса.',
@@ -296,16 +324,27 @@ export const ruSettingsLlm: SettingsLlmTranslations = {
     versionLabel: 'Версия движка',
     versionTooltip: 'Текущая установленная версия скомпилированного движка llama.cpp для выбранного бэкенда.',
     versionUnknown: '{key}: версия неизвестна',
-    kvLabel: 'Тип KV-кеша',
+    kvLabel: 'Тип K-кэша',
     kvTooltip: 'Квантование кеша контекста для значительной экономии VRAM при длинных диалогах.',
     kvF16: 'f16 (Полная точность)',
     kvQ8: 'q8_0 (8-бит квантование)',
     kvQ41: 'q4_1 (4-бит сбалансированный)',
     kvQ40: 'q4_0 (4-бит максимум экономии)',
     mlockTooltip: 'Блокирует модель в оперативной памяти (RAM), предотвращая её сброс в файл подкачки (swap). На Windows VirtualLock часто недоступен: загрузка не сломается, но появится предупреждение и блокировка не применится.',
-    flashTooltip: 'Включает оптимизированный алгоритм внимания, существенно ускоряющий генерацию и экономящий VRAM. Для квантованного KV-кеша включается автоматически; для Vulkan V-кеш принудительно остаётся f16 из-за артефактов.',
+    flashTooltip: 'Для квантования V нужен Flash Attention. В режиме «Авто» V использует F16 на Vulkan и при выключенном Flash Attention, иначе тип K. Квантование V на Vulkan может вызвать артефакты.',
     thinkLabel: 'Включить режим рассуждений (<think>)',
-    reasoningTooltip: 'Для локальных reasoning-моделей (Qwen3, DeepSeek-R1-Distill, gpt-oss и др.): сервер запускается с бюджетом рассуждений и отдаёт мышление отдельно от ответа. Требует перезапуска сервера (кнопка рядом).',
+    reasoningTooltip: 'Для локальных reasoning-моделей (Qwen3, DeepSeek-R1-Distill, gpt-oss и др.): сервер запускается с бюджетом рассуждений и отдаёт мышление отдельно от ответа. Перезапустите сервер в продвинутых настройках.',
+    settingsChanged: "Настройки изменились. Перезапустите сервер для применения.",
+    runningArgs: "Аргументы запущенного llama-server",
+    lastRequestLabel: "Последний запрос",
+    tokenUnit: "ток.",
+    promptRate: "Промпт",
+    generationRate: "Генерация",
+    firstTokenLabel: "Первый токен",
+    msUnit: "мс",
+    valueCacheLabel: "Тип V-кэша",
+    autoValueCache: "Авто",
+    microBatchLabel: "Микробатч",
     restartTitle: 'Локальный сервер',
     restartServerBtn: 'Перезапустить сервер',
     restartServerTip: 'Остановить и запустить локальный сервер заново с текущими настройками (нужно после смены режима рассуждений).',
@@ -329,10 +368,12 @@ export const ruSettingsLlm: SettingsLlmTranslations = {
     section: 'ПРОИЗВОДИТЕЛЬНОСТЬ И НАСТРОЙКА ПАМЯТИ',
     gpuLabel: 'Слои GPU',
     gpuTooltip: 'Сколько слоев модели разгрузить в видеопамять (GPU VRAM). Уменьшите, если не хватает VRAM.',
+    moeCacheMibTooltip: 'Сколько видеопамяти выделить под кэш экспертов MoE, хранящихся в оперативной памяти. Чем больше кэш, тем реже приходится передавать веса на видеокарту. 0 МиБ отключает кэш.',
+    moeCacheCpuShareTooltip: 'Когда кэш заполнен и нужного эксперта в нём нет, часть вычислений можно оставить на CPU. При 0 веса всегда передаются на GPU, при 0,5 половину таких запросов обрабатывает CPU, при 1 — все.',
     moeLabel: 'Слои CPU MoE',
     moeTooltip: '0 = Отключено. Сколько слоев Mixture of Experts (MoE) оставить в оперативной памяти CPU. Критично для огромных MoE моделей. Большие значения (например, 100) переносят все MoE-слои на CPU: GPU-бэкенд перестаёт ускорять обработку промпта, и первый ответ на длинном контексте может занять минуты.',
     batchLabel: 'Размер промт-батча',
-    batchTooltip: 'Количество токенов, обрабатываемых за раз. Установите 2048-4096 для ускорения обработки промпта на мощных GPU.',
+    batchTooltip: 'Максимальный размер логического батча при обработке промпта. По умолчанию 512 токенов. Размер микробатча ограничивает число токенов за один физический проход.',
     threadsLabel: 'Потоки CPU',
     threadsTooltip: '0 = Авто. Установите равным числу физических ядер процессора для оптимальной скорости на CPU.',
     customLabel: 'Пользовательские аргументы',
@@ -356,12 +397,12 @@ export const ruSettingsLlm: SettingsLlmTranslations = {
     mtpMaxTip: 'Сколько черновых токенов предсказывать за шаг (--spec-draft-n-max). Больше — быстрее, но промахи дороже. По умолчанию 16.',
     mmprojSection: 'VISION-ПРОЕКТОР (MMPROJ)',
     mmprojEnable: 'Включить mmproj',
-    mmprojEnableTip: 'Запускать сервер с --mmproj: проектор для понимания изображений мультимодальными моделями.',
+    mmprojEnableTip: 'Запускать сервер с --mmproj: проектор для понимания изображений мультимодальными моделями. После изменения перезапустите модель.',
     mmprojFileLabel: 'mmproj-файл',
     mmprojFileTip: 'GGUF-файл проектора из папки моделей, обычно вида *mmproj*.gguf.',
     mmprojFilePh: 'Выберите mmproj-файл…',
     mmprojAutoBadge: 'авто',
-    mmprojNoFileHint: 'Выберите mmproj-файл, иначе флаг не будет передан.',
+    mmprojNoFileHint: 'Не удалось однозначно определить mmproj. Выберите совместимый проектор в настройках LLM или отключите его для текстового режима.',
     clearFile: 'Очистить выбор'
   },
   prompting: {
@@ -376,30 +417,43 @@ export const ruSettingsLlm: SettingsLlmTranslations = {
   sampling: {
     cardTitle: 'Продвинутые сэмплеры локальных LLM',
     enableLabel: 'Включить расширенные сэмплеры',
-    enableTooltip: 'Активирует современные алгоритмы выборки токенов (Min-P, Dynamic Temperature, XTC, DRY) вместо устаревших методов.',
+    enableTooltip: 'Включает расширенные настройки. Начните с Min-P или выберите ролевой пресет с Adaptive-P и Top-nσ.',
     resetLabel: 'Сбросить',
-    resetTooltip: 'Вернуть эталонные значения ролевого сообщества (Min-P 0.05, DYN 0.75–1.25, XTC 0.5/0.1, DRY 0.8/1.75/2).',
-    resetDone: 'Продвинутые сэмплеры сброшены к эталонным значениям',
+    resetTooltip: 'Оставить Min-P 0,05 и выключить переопределение Top-K, Repetition Penalty, Adaptive-P, Top-nσ, динамическую температуру, XTC и DRY. Основная температура, Top-P и обычные штрафы сохранятся.',
+    resetDone: 'Расширенные настройки сэмплинга сброшены',
     minPSection: 'ДИНАМИЧЕСКОЕ ОТСЕЧЕНИЕ (MIN-P)',
+    adaptiveTip: 'Для локальной модели. Подстраивает выбор следующего токена с учётом предыдущих. Попробуйте, если реплики слишком предсказуемы.',
+    adaptiveTargetLabel: 'Целевая вероятность',
+    adaptiveTargetTip: 'Начните с 0,55. Повышайте на 0,05 для более привычных формулировок или снижайте для разнообразия. Строгие фильтры ограничивают эффект.',
+    adaptiveDecayLabel: 'Влияние предыдущих токенов',
+    adaptiveDecayTip: 'При 0,90 учитывается примерно 10 последних токенов. Уменьшите для более быстрой реакции на смену стиля, увеличьте для плавности.',
+    sigmaTip: 'Для локальной модели. Отсекает варианты, которые модель оценивает намного ниже лучшего. Попробуйте, если в репликах появляются неуместные слова.',
+    sigmaLabel: 'Порог отсечения (σ)',
+    sigmaValueTip: 'Начните с 2,5. Ниже — строже отбор, выше — больше разнообразия. Если вместе с Min-P реплики стали однообразными, увеличьте порог или ослабьте Min-P.',
     minPLabel: 'Min-P',
-    minPTooltip: 'Отсекает токены, чья вероятность меньше чем Min-P * вероятность самого вероятного токена. Значительно превосходит Top-P в современных моделях (рекомендуется 0.05-0.10).',
-    tempSection: 'СГЛАЖИВАНИЕ И ДИНАМИКА ТЕМПЕРАТУРЫ',
+    minPTooltip: 'Порог относительно самого вероятного токена. При 0,05 остаются варианты с вероятностью от 5% его вероятности. Если вместе с Top-nσ выбор слишком узкий, уменьшите Min-P.',
+    tempSection: 'Динамическая температура',
     dynMinLabel: 'Дин. темп. мин.',
-    dynMinTooltip: 'Минимальный порог динамической температуры. Позволяет модели быть точной при ясном контексте.',
+    dynMinTooltip: 'Нижняя граница динамической температуры. Установите 0 для отключения. В активном режиме диапазон заменяет основную температуру.',
     dynMaxLabel: 'Дин. темп. макс.',
-    dynMaxTooltip: 'Максимальный порог динамической температуры. Позволяет модели проявлять креативность при высокой неопределенности.',
+    dynMaxTooltip: 'Для включения задайте максимум выше ненулевого минимума. С Adaptive-P сначала попробуйте фиксированную температуру 1.',
     xtcSection: 'ЭКСКЛЮЗИВНОЕ ОТСЕЧЕНИЕ (XTC)',
     xtcProbLabel: 'Вероятность XTC',
-    xtcProbTooltip: 'Вероятность включения отсечения XTC для каждого сгенерированного токена. Устраняет шаблонные банальные фразы.',
+    xtcProbTooltip: 'Вероятность исключения популярных вариантов. При 0 XTC выключен. С Adaptive-P начните с 0, чтобы не отсеивать варианты до его работы.',
     xtcThreshLabel: 'Порог XTC',
     xtcThreshTooltip: 'Порог отсечения XTC. Токены с вероятностью выше порога (кроме абсолютного топа) отбрасываются.',
     drySection: 'СЭМПЛЕР DRY (НЕ ПОВТОРЯЙСЯ)',
     dryMultLabel: 'Множитель DRY',
-    dryMultTooltip: '0.0 = Отключено. Сила штрафа DRY за повторение ранее встреченных N-грамм и паттернов фраз (рекомендуется 0.8).',
+    dryMultTooltip: 'Штраф за повторение последовательностей токенов. При 0 выключен. Увеличивайте постепенно, если персонаж дословно повторяет целые фразы.',
     dryBaseLabel: 'База DRY',
     dryBaseTooltip: 'Экспоненциальная база для расчета штрафа DRY в зависимости от длины совпадения (по умолчанию 1.75).',
     dryLenLabel: 'Допустимая длина DRY',
     dryLenTooltip: 'Минимальная длина последовательности токенов (N-граммы), начиная с которой активируется штраф DRY (по умолчанию 2).',
+    penaltyStrength: 'Сила штрафа',
+    topKTip: 'Оставляет K самых вероятных вариантов следующего токена. Меньше K — строже выбор. При 0 фильтр отключён. Если переключатель выключен, действует настройка сервера.',
+    repeatTip: 'Снижает вероятность недавно использованных токенов. 1 — без штрафа. Начните с 1,05. Слишком высокий штраф может искажать имена и окончания слов.',
+    repeatWindowTip: 'Сколько последних токенов учитывать для штрафа. Начните с 256. Чем короче окно, тем быстрее можно снова использовать знакомые слова.',
+    dryWindowTip: 'Сколько последних токенов проверять на повтор целых фраз. 0 — весь контекст. Для длинного чата попробуйте 2048.',
   },
   engine: {
     toastTitle: 'llama.cpp Engine',
@@ -475,6 +529,7 @@ export const enSettingsLlm: SettingsLlmTranslations = {
     maxTokensTooltip: 'Max Response Length. Raise this well above the default if you use reasoning/thinking models, since their internal reasoning tokens are also counted against this limit.',
     reasoningLabel: 'Reasoning Effort',
     reasoningTooltip: 'Controls how much internal reasoning models may do before answering. Applies to OpenAI o-series/GPT-5, Claude extended thinking, Gemini, Grok, DeepSeek, Qwen and GLM reasoning models. For local models via llama.cpp it sets the server reasoning budget (--reasoning-budget).',
+    endpointSamplers: 'Use server sampling defaults for Local LLM and Open AI API (including compatible servers)',
     reasoningOff: 'Off',
     reasoningLow: 'Low',
     reasoningMedium: 'Medium',
@@ -483,7 +538,7 @@ export const enSettingsLlm: SettingsLlmTranslations = {
     tempLabel: 'Temperature',
     temperatureTooltip: '0.0 to 2.0. Higher values make the output more creative.',
     topPLabel: 'Top-P',
-    topPTooltip: '0.0 to 1.0. Core sampler. Set to 1.0 if using Min-P in Advanced Settings.',
+    topPTooltip: 'Top-P limits the cumulative probability of candidates. Set it to 1 to disable this filter. Min-P also works at lower values, but the combination may leave too few choices.',
     penalties: 'REPETITION PENALTIES',
     freqLabel: 'Frequency Penalty',
     freqTooltip: '0.0 to 2.0. Penalizes words based on their frequency in the text. Encourages wider vocabulary.',
@@ -508,16 +563,27 @@ export const enSettingsLlm: SettingsLlmTranslations = {
     versionLabel: 'Engine version',
     versionTooltip: 'Currently installed version of the compiled llama.cpp engine for the selected backend.',
     versionUnknown: '{key}: version unknown',
-    kvLabel: 'KV Cache Type',
+    kvLabel: 'K Cache Type',
     kvTooltip: 'Quantize Context Cache to save massive amounts of VRAM on long contexts.',
     kvF16: 'f16 (Full Precision)',
     kvQ8: 'q8_0 (8-bit Quantized)',
     kvQ41: 'q4_1 (4-bit Balanced)',
     kvQ40: 'q4_0 (4-bit Maximum Saving)',
     mlockTooltip: 'Lock model in RAM, preventing paging/swapping to disk. On Windows VirtualLock is often unavailable: loading still succeeds, but a warning appears and locking is skipped.',
-    flashTooltip: 'Enable Flash Attention to drastically speed up processing and save VRAM. It is forced on for quantized KV caches; on Vulkan the V cache is kept f16 to avoid upstream artifacts.',
+    flashTooltip: 'Quantized V requires Flash Attention. Auto uses F16 on Vulkan or when Flash Attention is off, otherwise it follows K. Quantized V on Vulkan may cause artifacts.',
     thinkLabel: 'Enable Thinking/Reasoning Mode (<think>)',
-    reasoningTooltip: 'For local reasoning models (Qwen3, DeepSeek-R1-Distill, gpt-oss, etc.): the server starts with a reasoning budget and exposes thinking separately from the answer. Requires a server restart (button nearby).',
+    reasoningTooltip: 'For local reasoning models (Qwen3, DeepSeek-R1-Distill, gpt-oss, etc.): the server starts with a reasoning budget and exposes thinking separately from the answer. Restart the server in advanced settings.',
+    settingsChanged: "Settings changed. Restart the server to apply them.",
+    runningArgs: "Running llama-server arguments",
+    lastRequestLabel: "Last request",
+    tokenUnit: "tokens",
+    promptRate: "Prompt",
+    generationRate: "Generation",
+    firstTokenLabel: "First token",
+    msUnit: "ms",
+    valueCacheLabel: "V cache type",
+    autoValueCache: "Auto",
+    microBatchLabel: "Microbatch",
     restartTitle: 'Local Server',
     restartServerBtn: 'Restart server',
     restartServerTip: 'Stop and start the local server again with current settings (needed after changing the reasoning mode).',
@@ -541,10 +607,12 @@ export const enSettingsLlm: SettingsLlmTranslations = {
     section: 'PERFORMANCE & MEMORY TUNING',
     gpuLabel: 'GPU Layers',
     gpuTooltip: 'How many model layers to offload to GPU. Reduce if running out of VRAM.',
+    moeCacheMibTooltip: 'VRAM reserved for caching MoE experts stored in system RAM. A larger cache can reduce weight transfers to the GPU. Set to 0 MiB to disable caching.',
+    moeCacheCpuShareTooltip: 'Once the cache is full, this controls how often the CPU handles a missing expert. At 0, weights are always uploaded to the GPU. At 0.5, the CPU handles half of all misses. At 1, it handles all misses.',
     moeLabel: 'CPU MoE Layers',
     moeTooltip: '0 = Disabled. How many Mixture of Experts (MoE) layers to keep in CPU RAM. Essential for huge MoE models. Large values (e.g. 100) move every MoE layer to the CPU: the GPU backend stops accelerating prompt processing and the first reply on a long context can take minutes.',
     batchLabel: 'Prompt Batch Size',
-    batchTooltip: 'Tokens processed at once. Set to 2048-4096 for massive MoE models to speed up prompt processing.',
+    batchTooltip: 'Maximum logical batch size for prompt processing. Defaults to 512 tokens. The microbatch size limits the tokens processed in one physical pass.',
     threadsLabel: 'CPU Threads',
     threadsTooltip: '0 = Auto. Set to your physical CPU core count for optimal inference speed on CPU.',
     customLabel: 'Custom Arguments',
@@ -568,12 +636,12 @@ export const enSettingsLlm: SettingsLlmTranslations = {
     mtpMaxTip: 'How many draft tokens to predict per step (--spec-draft-n-max). Higher is faster but misses cost more. Default 16.',
     mmprojSection: 'VISION PROJECTOR (MMPROJ)',
     mmprojEnable: 'Enable mmproj',
-    mmprojEnableTip: 'Launch the server with --mmproj: projector for image understanding by multimodal models.',
+    mmprojEnableTip: 'Launch the server with --mmproj: projector for image understanding by multimodal models. Restart the model after making changes.',
     mmprojFileLabel: 'mmproj file',
     mmprojFileTip: 'GGUF projector file from the models folder, usually named like *mmproj*.gguf.',
     mmprojFilePh: 'Select an mmproj file…',
     mmprojAutoBadge: 'auto',
-    mmprojNoFileHint: 'Select an mmproj file, otherwise the flag will not be passed.',
+    mmprojNoFileHint: 'Could not identify a unique mmproj. Select a matching projector in LLM settings or disable it for text-only use.',
     clearFile: 'Clear selection'
   },
   prompting: {
@@ -588,30 +656,43 @@ export const enSettingsLlm: SettingsLlmTranslations = {
   sampling: {
     cardTitle: 'Advanced Local LLM Sampling',
     enableLabel: 'Enable Advanced Sampling',
-    enableTooltip: 'Activates modern token sampling algorithms (Min-P, Dynamic Temperature, XTC, DRY) replacing legacy methods.',
+    enableTooltip: 'Enable advanced sampling. Start with Min-P or choose a roleplay preset with Adaptive-P and Top-nσ.',
     resetLabel: 'Reset',
-    resetTooltip: 'Restore roleplay-community reference values (Min-P 0.05, DYN 0.75–1.25, XTC 0.5/0.1, DRY 0.8/1.75/2).',
-    resetDone: 'Advanced samplers reset to reference values',
+    resetTooltip: 'Set Min-P to 0.05 and disable the Top-K override, Repetition Penalty, Adaptive-P, Top-nσ, dynamic temperature, XTC and DRY. Keep the main temperature, Top-P and frequency and presence penalties.',
+    resetDone: 'Advanced sampling settings reset',
     minPSection: 'DYNAMIC TRUNCATION (MIN-P)',
+    adaptiveTip: 'For local models. Adjusts the next token choice based on recent choices. Try it if dialogue feels too predictable.',
+    adaptiveTargetLabel: 'Target probability',
+    adaptiveTargetTip: 'Start at 0.55. Raise by 0.05 for more predictable wording or lower for variety. Strict filters limit the effect.',
+    adaptiveDecayLabel: 'History decay',
+    adaptiveDecayTip: 'At 0.90, about 10 recent tokens influence the adjustment. Lower values react faster to style changes. Higher values smooth the adjustment.',
+    sigmaTip: 'For local models. Filters out tokens scored far below the best candidate. Try it if dialogue contains out-of-place words.',
+    sigmaLabel: 'Cutoff (σ)',
+    sigmaValueTip: 'Start at 2.5. Lower values filter more strictly. Higher values allow more variety. If replies become repetitive with Min-P, raise this threshold or lower Min-P.',
     minPLabel: 'Min-P',
-    minPTooltip: 'Cuts off tokens whose probability is less than Min-P * probability of top token. Vastly superior to Top-P in modern models (recommended: 0.05-0.10).',
-    tempSection: 'TEMPERATURE SMOOTHING & DYNAMICS',
+    minPTooltip: 'At 0.05, tokens need at least 5% of the leading token’s probability. Lower Min-P if combining it with Top-nσ makes replies too predictable.',
+    tempSection: 'Dynamic Temperature',
     dynMinLabel: 'Dynamic Temp Min',
-    dynMinTooltip: 'Minimum boundary for dynamic temperature. Allows precision on clear contexts.',
+    dynMinTooltip: 'Lower bound for dynamic temperature. Set to 0 to disable. The active range replaces the main temperature.',
     dynMaxLabel: 'Dynamic Temp Max',
-    dynMaxTooltip: 'Maximum boundary for dynamic temperature. Allows creative flair under uncertain contexts.',
+    dynMaxTooltip: 'Set this above a positive minimum to enable dynamic temperature. Try a fixed temperature of 1 first with Adaptive-P.',
     xtcSection: 'EXCLUSIVE TRUNCATION (XTC)',
     xtcProbLabel: 'XTC Probability',
-    xtcProbTooltip: 'Probability of enabling XTC cutoff per generated token. Eliminates cliché robotic phrases.',
+    xtcProbTooltip: 'Chance of removing popular candidates. Start at 0 with Adaptive-P so XTC leaves the choices intact.',
     xtcThreshLabel: 'XTC Threshold',
     xtcThreshTooltip: 'XTC truncation threshold. Candidates above this threshold are pruned out to encourage novelty.',
     drySection: "DRY (DON'T REPEAT YOURSELF) SAMPLER",
     dryMultLabel: 'DRY Multiplier',
-    dryMultTooltip: '0.0 = Disabled. Strength of the DRY penalty against repeating sequence patterns (recommended: 0.8).',
+    dryMultTooltip: 'Penalizes repeated token sequences. Set to 0 to disable. Increase gradually if the character repeats entire phrases verbatim.',
     dryBaseLabel: 'DRY Base',
     dryBaseTooltip: 'Exponential base for DRY penalty scaling relative to match length (default: 1.75).',
     dryLenLabel: 'DRY Allowed Length',
     dryLenTooltip: 'Minimum token sequence length before DRY penalty triggers (default: 2).',
+    penaltyStrength: 'Penalty strength',
+    topKTip: 'Keep the K most likely next tokens. Lower K narrows the choice. Set 0 to disable filtering. Switch off to use the server default.',
+    repeatTip: 'Discourages recently used tokens. 1 is neutral. Try 1.05. High values can distort names and word endings.',
+    repeatWindowTip: 'Number of recent tokens checked for repetition. Start with 256. Shorter windows allow earlier words to recur sooner.',
+    dryWindowTip: 'Recent tokens checked for repeated phrases. 0 uses the full context. Try 2048 for long chats.',
   },
   engine: {
     toastTitle: 'llama.cpp Engine',

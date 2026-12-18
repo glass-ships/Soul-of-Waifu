@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { withoutRefs } from "../../utils/memory-reference";
   import { onDestroy } from 'svelte';
   import SowSearch from '../ui/SowSearch.svelte';
   import SowModal from '../common/SowModal.svelte';
@@ -398,7 +399,7 @@
   const intensity = $derived(
     Math.min(5, Math.max(1, Number(memoryStore.charState.internal_state.intensity) || 3))
   );
-  const emotionName = $derived(memoryStore.charState.internal_state.primary_emotion || 'Calm');
+  const emotionName = $derived(localizedEmotionName(memoryStore.charState.internal_state.primary_emotion) || i18n.t.emotions.neutral);
   const moodWarmth = $derived(
     Math.max(-1, Math.min(1, Number(memoryStore.charState.mood?.warmth) || 0))
   );
@@ -423,6 +424,38 @@
     ''
   );
 
+  const SOUL_MEMORY_PLACEHOLDERS = new Set(['None.', 'No dynamic registered.', 'Observing and responding.', 'The current conversation.']);
+  function isPlaceholderDefault(v: string | null | undefined): boolean {
+    return !v || SOUL_MEMORY_PLACEHOLDERS.has(v.trim());
+  }
+  function localizedOr(v: string | null | undefined, fallback: string): string {
+    return isPlaceholderDefault(v) ? fallback : (v as string);
+  }
+  const TRUST_LEVELS_EN = ['Distrustful', 'Wary', 'Neutral', 'Developing Trust', 'Deeply Bound', 'Unstable'];
+  function trustLevelLabel(level: string | null | undefined): string {
+    const raw = (level || '').trim();
+    const idx = TRUST_LEVELS_EN.indexOf(raw);
+    return idx >= 0 ? (t.trustSteps[idx] ?? raw) : raw;
+  }
+  const EMOTION_ALIASES_LOCAL: Record<string, string> = {
+    calm: 'neutral',
+    happy: 'joy',
+    smug: 'joy',
+    angry: 'anger',
+    sad: 'sadness',
+    surprised: 'surprise',
+    blush: 'embarrassment',
+  };
+  function localizedEmotionName(raw: string | null | undefined): string {
+    const v = (raw || '').trim();
+    if (!v) return '';
+    const key = v.toLowerCase();
+    const labels = i18n.t.emotions as Record<string, string>;
+    if (key in labels) return labels[key];
+    const alias = EMOTION_ALIASES_LOCAL[key];
+    return alias ? (labels[alias] ?? v) : v;
+  }
+
   function escapeHtml(s: string): string {
     return s
       .replace(/&/g, '&amp;')
@@ -439,6 +472,7 @@
     return out;
   }
   function renderHistoryMarkdown(raw: string): string {
+    raw=withoutRefs(raw);
     const lines = (raw || '').replace(/\r\n?/g, '\n').split('\n');
     const html: string[] = [];
     let listBuf: string[] = [];
@@ -495,6 +529,7 @@
     return html.join('');
   }
   function stripMarkdown(s: string): string {
+    s=withoutRefs(s);
     return (s || '')
       .replace(/```[\s\S]*?```/g, ' ')
       .replace(/`([^`]+?)`/g, '$1')
@@ -725,17 +760,17 @@
                 <div class="{sectionTitle} flex items-center gap-2"><Compass class="w-3.5 h-3.5" /><span>{t.databaseTab.cognitiveDrives}</span></div>
                 <div class="flex flex-col gap-1">
                   <span class="text-[10px] uppercase tracking-wider {muted}">{t.databaseTab.agendaLabel}</span>
-                  <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{memoryStore.charState.cognitive_drive.active_agenda || t.databaseTab.defaultAgenda}</p>
+                  <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{localizedOr(memoryStore.charState.cognitive_drive.active_agenda, t.databaseTab.defaultAgenda)}</p>
                   <span class="text-[10px] leading-snug {muted}">{t.moodPanel.agendaHint}</span>
                 </div>
                 <div class="flex flex-col gap-1 pt-2 border-t border-[var(--glass-border)]">
                   <span class="text-[10px] uppercase tracking-wider {muted}">{t.databaseTab.focusLabel}</span>
-                  <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{memoryStore.charState.cognitive_drive.immediate_focus || t.databaseTab.defaultFocus}</p>
+                  <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{localizedOr(memoryStore.charState.cognitive_drive.immediate_focus, t.databaseTab.defaultFocus)}</p>
                   <span class="text-[10px] leading-snug {muted}">{t.moodPanel.focusHint}</span>
                 </div>
                 <div class="flex flex-col gap-1 pt-2 border-t border-[var(--glass-border)]">
                   <span class="text-[10px] uppercase tracking-wider {muted}">{t.databaseTab.psychologicalTension}</span>
-                  <p class="text-xs text-[var(--text-secondary)] leading-relaxed select-text">{memoryStore.charState.internal_state.psychological_tension || t.databaseTab.noTension}</p>
+                  <p class="text-xs text-[var(--text-secondary)] leading-relaxed select-text">{localizedOr(memoryStore.charState.internal_state.psychological_tension, t.databaseTab.noTension)}</p>
                 </div>
               </div>
 
@@ -790,7 +825,7 @@
                           </div>
                         {:else}
                           <div class="flex flex-col gap-1 flex-1 min-w-0">
-                            <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{debt.text}</p>
+                            <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{withoutRefs(debt.text)}</p>
                             {#if debt.date}<span class="text-[10px] font-mono flex items-center gap-1 {muted}"><Clock class="w-3 h-3" />{debt.date}</span>{/if}
                           </div>
                           <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -845,13 +880,13 @@
                   {/if}
                   <div class="flex flex-col gap-0.5 min-w-0">
                     <span class="text-sm font-bold text-[var(--text-primary)] truncate">{dossierName}</span>
-                    <span class="text-[11px] {muted} truncate">{memoryStore.userState.role_in_story || t.userTab.notRecorded}</span>
+                    <span class="text-[11px] {muted} truncate">{localizedOr(memoryStore.userState.role_in_story, t.userTab.notRecorded)}</span>
                   </div>
                   <div class="ml-auto flex items-center gap-1.5 shrink-0">
                     <span class="px-2 py-0.5 rounded-full bg-white/[0.04] border border-[var(--glass-border)] text-[10px] font-mono {muted}">{t.attitudePanel.daysKnown} {memoryStore.userState.days_known ?? 0}</span>
                   </div>
                 </div>
-                <p class="text-xs text-[var(--text-secondary)] leading-relaxed select-text">{dossierDesc || t.userTab.notRecorded}</p>
+                <p class="text-xs text-[var(--text-secondary)] leading-relaxed select-text">{localizedOr(dossierDesc, t.userTab.notRecorded)}</p>
                 <div class="flex items-center gap-4 text-[11px] pt-2 border-t border-[var(--glass-border)]">
                   <span class={muted}>{t.attitudePanel.lastSeen} <span class="font-mono text-[var(--text-primary)]">{memoryStore.userState.last_seen || t.attitudePanel.neverSeen}</span></span>
                 </div>
@@ -860,7 +895,7 @@
               
               <div class="{panelCls} p-5 flex flex-col gap-2">
                 <div class="{sectionTitle}">{t.userTab.dynamicTension}</div>
-                {#if (memoryStore.userState.dynamic_description || '').trim() && memoryStore.userState.dynamic_description !== t.userTab.defaultDynamic}
+                {#if (memoryStore.userState.dynamic_description || '').trim() && !isPlaceholderDefault(memoryStore.userState.dynamic_description) && memoryStore.userState.dynamic_description !== t.userTab.defaultDynamic}
                   <p class="text-[13px] text-[var(--text-primary)] leading-relaxed select-text first-letter:float-left first-letter:mr-1.5 first-letter:text-[19px] first-letter:font-bold first-letter:leading-[21px] first-letter:text-[var(--accent)]">{memoryStore.userState.dynamic_description.trim()}</p>
                 {:else}
                   <p class="text-xs {muted}">{t.userTab.defaultDynamic}</p>
@@ -879,7 +914,7 @@
                   <div class="flex flex-col gap-1">
                     <div class="flex items-baseline justify-between gap-2">
                       <span class="text-[11px] {muted}">{t.attitudePanel.trustScore}</span>
-                      <span class="font-mono text-[11px] text-[var(--text-primary)]">{memoryStore.userState.trust_score ?? 5}/10 · {memoryStore.userState.trust_level}</span>
+                      <span class="font-mono text-[11px] text-[var(--text-primary)]">{memoryStore.userState.trust_score ?? 5}/10 · {trustLevelLabel(memoryStore.userState.trust_level)}</span>
                     </div>
                     <div class="h-1.5 rounded-full bg-white/10 overflow-hidden">
                       <div class="h-full rounded-full bg-[var(--accent)] transition-all" style="width: {(memoryStore.userState.trust_score ?? 5) * 10}%"></div>
@@ -942,7 +977,7 @@
                             <span class="text-[9px] uppercase font-semibold {promiseStatus === 'kept' ? 'text-[var(--success)]' : promiseStatus === 'broken' ? 'text-[var(--danger)]' : muted}">
                               {promiseStatus === 'kept' ? t.promisesPanel.statusKept : promiseStatus === 'broken' ? t.promisesPanel.statusBroken : t.promisesPanel.statusOpen}
                             </span>
-                            <p class="text-xs leading-relaxed select-text {promiseStatus === 'kept' ? 'text-[var(--text-muted)] line-through' : 'text-[var(--text-primary)]'}">{promise.text}</p>
+                            <p class="text-xs leading-relaxed select-text {promiseStatus === 'kept' ? 'text-[var(--text-muted)] line-through' : 'text-[var(--text-primary)]'}">{withoutRefs(promise.text)}</p>
                             {#if promise.date}<span class="text-[10px] font-mono flex items-center gap-1 {muted}"><Clock class="w-3 h-3" />{promise.date}</span>{/if}
                           </div>
                           <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
@@ -1007,7 +1042,7 @@
                             </div>
                           {:else}
                             <div class="flex flex-col gap-1 flex-1 min-w-0">
-                              <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{fact.text}</p>
+                              <p class="text-xs text-[var(--text-primary)] leading-relaxed select-text">{withoutRefs(fact.text)}</p>
                               {#if fact.date}<span class="text-[10px] font-mono flex items-center gap-1 {muted}"><Clock class="w-3 h-3" />{fact.date}</span>{/if}
                             </div>
                             <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
@@ -1299,7 +1334,7 @@
                       <span class="text-[9px] uppercase font-semibold {muted}">{fact.category}</span>
                       {#if fact.date}<span class="text-[10px] font-mono {muted}">{fact.date}</span>{/if}
                     </div>
-                    <span class="text-[var(--text-primary)] leading-relaxed">{fact.text}</span>
+                    <span class="text-[var(--text-primary)] leading-relaxed">{withoutRefs(fact.text)}</span>
                   </div>
                 </button>
               {/each}

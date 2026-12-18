@@ -2,6 +2,7 @@
   import { onMount, onDestroy } from 'svelte';
   import SowSwitch from '../ui/SowSwitch.svelte';
   import { settingsStore, CONTEXT_VALUES } from '../../stores/settings.svelte';
+  import { genSpeedStore } from '../../stores/gen-speed.svelte';
   import { modelsStore } from '../../stores/models.svelte';
   import { i18n } from '../../i18n/translations.svelte';
   import { sow_toast } from '../../stores/toast.svelte';
@@ -223,6 +224,7 @@
     engineUnlisten = null;
   });
   onMount(async () => {
+    void modelsStore.refreshModels();
     installedVersions = await getEngineVersions();
     void refreshGpuList();
     void modelsStore.refreshStatus();
@@ -241,6 +243,9 @@
       }
     } catch {}
   });
+  const llmConfig = $derived(settingsStore.localLlm);
+  const automaticV = $derived(!llmConfig.enableFlashAttention ||
+    (llmConfig.computeDevice === 'GPU' && llmConfig.gpuBackend === 'Vulkan') ? 'f16' : llmConfig.kvCacheType);
   const serverRunning = $derived(modelsStore.serverStatus?.status === 'running');
   let restartingServer = $state(false);
   async function handleRestartServer() {
@@ -422,7 +427,7 @@
 
   const draftOptions = $derived(
     modelsStore.models.map((m) => ({
-      value: m.fileName,
+      value: modelsStore.models.some(x=>x!==m && x.fileName===m.fileName)?m.fullPath:m.fileName,
       label: m.fileName,
       sublabel: m.fileName === activeMainFile && activeMainFile ? tDv.mtpSameAsMain : undefined,
       disabled: !!activeMainFile && m.fileName === activeMainFile
@@ -431,8 +436,8 @@
 
   const mmprojOptions = $derived(
     modelsStore.models
-      .filter((m) => /mmproj/i.test(m.fileName))
-      .map((m) => ({ value: m.fileName, label: m.fileName }))
+      .filter((m) => /mm[-_]?proj|vision[-_]?proj|projector/i.test(m.fileName))
+      .map((m) => ({ value: modelsStore.models.some(x=>x!==m && x.fileName===m.fileName)?m.fullPath:m.fileName, label: m.fileName, sublabel:m.fullPath }))
   );
 
 
@@ -488,6 +493,28 @@
   }
   const parsedCustomArgs = $derived(parseCustomArgs(settingsStore.localLlm.customArgs));
 </script>
+
+{#snippet samplerGroup(key: Parameters<typeof settingsStore.setSamplerEnabled>[0], title: string, help: string, controls: import('svelte').Snippet)}
+  {@const enabled = settingsStore.localLlm[key]}
+  <div class="grid min-w-0 gap-3 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-6 py-4 first:pt-0 last:pb-0">
+    <div class="flex items-center gap-3 md:min-h-10 self-start">
+      <SowSwitch
+        checked={enabled}
+        disabled={!settingsStore.localLlm.enableAdvancedSampling}
+        onchange={(v) => settingsStore.setSamplerEnabled(key, v)}
+        ariaLabel={title}
+      />
+      <span class="text-xs font-semibold text-[#D4D4D4]">{title}</span>
+      <span class="text-white/40 hover:text-white/80 transition-colors cursor-help inline-flex shrink-0"
+        use:tooltip={{ text: help, position: 'top' }}>
+        <HelpCircle class="w-3.5 h-3.5" />
+      </span>
+    </div>
+    <div inert={!enabled} class="flex flex-col gap-3 min-w-0 transition-opacity duration-200 {enabled || !settingsStore.localLlm.enableAdvancedSampling ? '' : 'opacity-45 grayscale'}">
+      {@render controls()}
+    </div>
+  </div>
+{/snippet}
 <div class="flex flex-col gap-6 select-none font-['Inter_Tight',sans-serif] min-w-0">
   <SettingsHero
     icon={Cpu}
@@ -594,6 +621,33 @@
       <span class="text-[11px] text-white/40 font-medium">{i18n.t.settings.llm.tabs.advancedHint}</span>
     </button>
   </div>
+  {#if serverRunning}
+    <div class="my-3 space-y-2 text-xs text-white/70">
+      {#if modelsStore.restartRequired}
+        <div class="flex flex-wrap items-center gap-3 text-amber-300">
+          {i18n.t.settings.llm.hardware.settingsChanged}
+          <button type="button" class="underline" disabled={restartingServer} onclick={() => void handleRestartServer()}>
+            {i18n.t.settings.llm.hardware.restartServerBtn}
+          </button>
+        </div>
+      {/if}
+      {#if modelsStore.serverStatus.launchArgs?.length}
+        <details>
+          <summary class="cursor-pointer">{i18n.t.settings.llm.hardware.runningArgs}</summary>
+          <code class="block break-all py-2">{modelsStore.serverStatus.launchArgs.map(arg => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(' ')}</code>
+        </details>
+      {/if}
+      {#if genSpeedStore.lastLocal}
+        {@const m = genSpeedStore.lastLocal}
+        <div class="flex flex-wrap gap-4 tabular-nums">
+          <span>{i18n.t.settings.llm.hardware.lastRequestLabel} · {m.tokens} {i18n.t.settings.llm.hardware.tokenUnit}</span>
+          <span>{i18n.t.settings.llm.hardware.promptRate} {m.prompt?.toFixed(1) ?? '—'} {i18n.t.sidebar.engine.tpsUnit}</span>
+          <span>{i18n.t.settings.llm.hardware.generationRate} {m.generation.toFixed(1)} {i18n.t.sidebar.engine.tpsUnit}</span>
+          <span>{i18n.t.settings.llm.hardware.firstTokenLabel} {Math.round(m.ttft)} {i18n.t.settings.llm.hardware.msUnit}</span>
+        </div>
+      {/if}
+    </div>
+  {/if}
   {#if activeSubtab === 'general'}
     <div class="flex flex-col gap-6 animate-in fade-in duration-150 min-w-0">
       <SettingsCard>
@@ -655,7 +709,7 @@
               <SowSlider
                 min={16}
                 max={131072}
-                step={64}
+                step={1}
                 showInput={true}
                 bind:value={settingsStore.localLlm.maxTokens}
                 onchange={() => settingsStore.saveLocalLlm()}
@@ -678,24 +732,67 @@
                 <HelpCircle class="w-3.5 h-3.5" />
               </span>
             </label>
-            <div class="md:col-span-8 min-w-0">
-              <SowSelect
-                value={settingsStore.localLlm.reasoningEffort}
-                options={[
-                  { value: 'none', label: i18n.t.settings.llm.general.reasoningOff },
-                  { value: 'low', label: i18n.t.settings.llm.general.reasoningLow },
-                  { value: 'medium', label: i18n.t.settings.llm.general.reasoningMedium },
-                  { value: 'high', label: i18n.t.settings.llm.general.reasoningHigh }
-                ]}
-                onchange={(val) => {
-                  settingsStore.localLlm.reasoningEffort = val;
-                  settingsStore.saveLocalLlm();
-                }}
-              />
+            <div class="md:col-span-8 flex flex-wrap items-center gap-4 min-w-0">
+              <div class="flex-1 min-w-[10rem]">
+                <SowSelect
+                  value={settingsStore.localLlm.reasoningEffort}
+                  options={[
+                    { value: 'none', label: i18n.t.settings.llm.general.reasoningOff },
+                    { value: 'low', label: i18n.t.settings.llm.general.reasoningLow },
+                    { value: 'medium', label: i18n.t.settings.llm.general.reasoningMedium },
+                    { value: 'high', label: i18n.t.settings.llm.general.reasoningHigh }
+                  ]}
+                  onchange={(val) => {
+                    settingsStore.localLlm.reasoningEffort = val;
+                    settingsStore.localLlm.enableReasoningMode = val !== 'none';
+                    settingsStore.saveLocalLlm();
+                  }}
+                />
+              </div>
+              <label class="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={llmConfig.enableReasoningMode && llmConfig.reasoningEffort !== 'none'}
+                  onchange={(event) => {
+                    settingsStore.localLlm.enableReasoningMode = event.currentTarget.checked;
+                    if (event.currentTarget.checked && llmConfig.reasoningEffort === 'none') {
+                      settingsStore.localLlm.reasoningEffort = 'medium';
+                    }
+                    settingsStore.saveLocalLlm();
+                  }}
+                  class="sr-only peer"
+                />
+                <div class="w-5 h-5 shrink-0 peer-focus-visible:ring-2 rounded-[5px] bg-[rgba(0,0,0,0.3)] border border-white/20 peer-checked:bg-[rgba(25,25,35,0.9)] peer-checked:border-white/60 flex items-center justify-center transition-all shadow-inner">
+                  {#if llmConfig.enableReasoningMode && llmConfig.reasoningEffort !== 'none'}
+                    <svg class="w-3.5 h-3.5 text-white stroke-[2.5]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                  {/if}
+                </div>
+                <span class="text-xs font-medium text-white/90">{i18n.t.settings.llm.hardware.thinkLabel}</span>
+                <span
+                  class="text-white/40 hover:text-white/80 transition-colors cursor-help inline-flex items-center shrink-0"
+                  use:tooltip={{
+                    text: i18n.t.settings.llm.hardware.reasoningTooltip,
+                    position: 'top'
+                  }}
+                >
+                  <HelpCircle class="w-3.5 h-3.5" />
+                </span>
+              </label>
             </div>
           </div>
         </div>
         <div class="flex flex-col gap-4 min-w-0">
+          <label class="flex items-center gap-2 text-xs text-white/90 cursor-pointer">
+            <input type="checkbox" checked={llmConfig.useEndpointSamplers}
+              onchange={(event) => {
+                settingsStore.localLlm.useEndpointSamplers = event.currentTarget.checked;
+                settingsStore.saveLocalLlm();
+              }}
+            />
+            {i18n.t.settings.llm.general.endpointSamplers}
+          </label>
           <div class="flex flex-col sm:flex-row items-center gap-4 min-w-0">
             <label 
               for="temp-slider"
@@ -1146,6 +1243,20 @@
               />
             </div>
           </div>
+          <div class="grid grid-cols-1 md:grid-cols-12 items-center gap-2 md:gap-6">
+            <span class="md:col-span-4 text-xs font-semibold">{i18n.t.settings.llm.hardware.valueCacheLabel}</span>
+            <div class="md:col-span-8">
+              <SowSelect value={llmConfig.valueCacheType || 'auto'}
+                options={[
+                  {value:'auto', label:i18n.t.settings.llm.hardware.autoValueCache + ' · ' + automaticV.toUpperCase()},
+                  {value:'f16', label:'F16'},
+                  ...(llmConfig.enableFlashAttention ? ['q8_0','q4_1','q4_0'].map(value => ({value, label:value.toUpperCase()})) : [])
+                ]}
+                onchange={(val) => { settingsStore.localLlm.valueCacheType = val; settingsStore.saveLocalLlm(); }}
+              />
+              <p class="mt-1 text-[11px] text-white/50">{i18n.t.settings.llm.hardware.flashTooltip}</p>
+            </div>
+          </div>
           <div class="grid grid-cols-1 md:grid-cols-12 items-center gap-2 md:gap-6 pt-1 min-w-0">
             <span class="hidden md:block md:col-span-4"></span>
             <div class="md:col-span-8 flex flex-wrap items-center gap-5 min-w-0">
@@ -1177,8 +1288,12 @@
               <label class="flex items-center gap-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  bind:checked={settingsStore.localLlm.enableFlashAttention}
-                  onchange={() => settingsStore.saveLocalLlm()}
+                  checked={llmConfig.enableFlashAttention}
+                  onchange={(event) => {
+                    settingsStore.localLlm.enableFlashAttention = event.currentTarget.checked;
+                    if (!event.currentTarget.checked && llmConfig.valueCacheType?.startsWith('q')) settingsStore.localLlm.valueCacheType = 'auto';
+                    settingsStore.saveLocalLlm();
+                  }}
                   class="sr-only peer"
                 />
                 <div class="w-5 h-5 rounded-[5px] bg-[rgba(0,0,0,0.3)] border border-white/20 peer-checked:bg-[rgba(25,25,35,0.9)] peer-checked:border-white/60 flex items-center justify-center transition-all shadow-inner">
@@ -1193,31 +1308,6 @@
                   class="text-white/40 hover:text-white/80 transition-colors cursor-help inline-flex items-center shrink-0"
                   use:tooltip={{
                     text: i18n.t.settings.llm.hardware.flashTooltip,
-                    position: 'top'
-                  }}
-                >
-                  <HelpCircle class="w-3.5 h-3.5" />
-                </span>
-              </label>
-              <label class="flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  bind:checked={settingsStore.localLlm.enableReasoningMode}
-                  onchange={() => settingsStore.saveLocalLlm()}
-                  class="sr-only peer"
-                />
-                <div class="w-5 h-5 rounded-[5px] bg-[rgba(0,0,0,0.3)] border border-white/20 peer-checked:bg-[rgba(25,25,35,0.9)] peer-checked:border-white/60 flex items-center justify-center transition-all shadow-inner">
-                  {#if settingsStore.localLlm.enableReasoningMode}
-                    <svg class="w-3.5 h-3.5 text-white stroke-[2.5]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
-                    </svg>
-                  {/if}
-                </div>
-                <span class="text-xs font-medium text-white/90">{i18n.t.settings.llm.hardware.thinkLabel}</span>
-                <span
-                  class="text-white/40 hover:text-white/80 transition-colors cursor-help inline-flex items-center shrink-0"
-                  use:tooltip={{
-                    text: i18n.t.settings.llm.hardware.reasoningTooltip,
                     position: 'top'
                   }}
                 >
@@ -1295,7 +1385,28 @@
               />
             </div>
           </div>
-          <div class="flex flex-col sm:flex-row items-center gap-4 min-w-0">
+          <p class="text-[11px] leading-relaxed text-white/50">{i18n.t.voiceTools.moeHelp}</p>
+        {#each ['moeCacheMib','moeCacheCpuShare'] as field}
+        <div class="flex flex-col sm:flex-row sm:items-center gap-4">
+          <span class="sm:w-44 shrink-0 flex items-center gap-1.5 text-xs font-semibold text-[#D4D4D4]">
+            {field==='moeCacheMib'?'MoE cache · MiB':i18n.t.voiceTools.cpuMisses}
+            <span
+              class="text-white/40 hover:text-white/80 transition-colors cursor-help inline-flex items-center shrink-0"
+              use:tooltip={{
+                text: field === 'moeCacheMib'
+                  ? i18n.t.settings.llm.performance.moeCacheMibTooltip
+                  : i18n.t.settings.llm.performance.moeCacheCpuShareTooltip,
+                position: 'top'
+              }}
+            >
+              <HelpCircle class="w-3.5 h-3.5" />
+            </span>
+          </span>
+          <div class="flex-1"><SowSlider min={0} max={field==='moeCacheMib'?65536:1} step={field==='moeCacheMib'?1:0.01} showInput={true}
+            bind:value={settingsStore.localLlm[field as 'moeCacheMib'|'moeCacheCpuShare']} onchange={()=>settingsStore.saveLocalLlm()}/></div>
+        </div>
+        {/each}
+        <div class="flex flex-col sm:flex-row items-center gap-4 min-w-0">
             <label 
               for="batch-size-slider"
               class="w-full sm:w-44 text-xs font-semibold text-[#D4D4D4] font-['Inter_Tight',sans-serif] shrink-0 flex items-center gap-1.5 min-w-0"
@@ -1318,8 +1429,18 @@
                 step={128}
                 showInput={true}
                 bind:value={settingsStore.localLlm.promptBatchSize}
-                onchange={() => settingsStore.saveLocalLlm()}
+                onchange={() => {
+                  settingsStore.localLlm.microBatchSize = Math.min(llmConfig.microBatchSize || 512, llmConfig.promptBatchSize);
+                  settingsStore.saveLocalLlm();
+                }}
               />
+            </div>
+          </div>
+          <div class="flex flex-col sm:flex-row items-center gap-4 min-w-0">
+            <span class="w-full sm:w-44 text-xs font-semibold shrink-0">{i18n.t.settings.llm.hardware.microBatchLabel} (ubatch)</span>
+            <div class="flex-1 w-full min-w-0">
+              <SowSlider min={32} max={llmConfig.promptBatchSize} step={32} showInput={true}
+                bind:value={settingsStore.localLlm.microBatchSize} onchange={() => settingsStore.saveLocalLlm()} />
             </div>
           </div>
           <div class="flex flex-col sm:flex-row items-center gap-4 min-w-0">
@@ -1674,11 +1795,52 @@
           </div>
           {/snippet}
         </SettingsSectionHeader>
-        <div class="flex flex-col gap-6 transition-all duration-200 min-w-0 {settingsStore.localLlm.enableAdvancedSampling ? 'opacity-100' : 'opacity-35 pointer-events-none select-none grayscale'}">
-          <div class="flex flex-col gap-4 min-w-0">
+        <div inert={!settingsStore.localLlm.enableAdvancedSampling} class="divide-y divide-white/[0.06] min-w-0 transition-opacity duration-200 {settingsStore.localLlm.enableAdvancedSampling ? '' : 'opacity-40 grayscale'}">
+          {#snippet topKEnabledControls()}
             <SowSlider
-              label={i18n.t.settings.llm.sampling.minPLabel}
-              tooltip={i18n.t.settings.llm.sampling.minPTooltip}
+              ariaLabel="Top-K"
+              class="lg:pl-48"
+              showInput={true}
+              bind:value={settingsStore.localLlm.topK}
+              min={0}
+              max={512}
+              step={1}
+              precision={0}
+              accentColor="cyan"
+              onChange={() => settingsStore.saveLocalLlm()}
+            />
+          {/snippet}
+          {@render samplerGroup('topKEnabled', 'Top-K', i18n.t.settings.llm.sampling.topKTip, topKEnabledControls)}
+          {#snippet repeatEnabledControls()}
+            <SowSlider
+              label={i18n.t.settings.llm.sampling.penaltyStrength}
+              tooltip={i18n.t.settings.llm.sampling.repeatTip}
+              bind:value={settingsStore.localLlm.repeatPenalty}
+              min={1}
+              max={2}
+              step={0.01}
+              precision={2}
+              accentColor="cyan"
+              onChange={() => settingsStore.saveLocalLlm()}
+            />
+            <SowSlider
+              label="Repeat Last N"
+              tooltip={i18n.t.settings.llm.sampling.repeatWindowTip}
+              bind:value={settingsStore.localLlm.repeatLastN}
+              min={1}
+              max={32768}
+              step={1}
+              precision={0}
+              accentColor="cyan"
+              onChange={() => settingsStore.saveLocalLlm()}
+            />
+          {/snippet}
+          {@render samplerGroup('repeatEnabled', 'Repetition Penalty', i18n.t.settings.llm.sampling.repeatTip, repeatEnabledControls)}
+          {#snippet minPEnabledControls()}
+            <SowSlider
+              ariaLabel="Min-P"
+              class="lg:pl-48"
+              showInput={true}
               bind:value={settingsStore.localLlm.minP}
               min={0}
               max={1}
@@ -1687,8 +1849,49 @@
               accentColor="cyan"
               onChange={() => settingsStore.saveLocalLlm()}
             />
-          </div>
-          <div class="flex flex-col gap-4 min-w-0">
+          {/snippet}
+          {@render samplerGroup('minPEnabled', i18n.t.settings.llm.sampling.minPLabel, i18n.t.settings.llm.sampling.minPTooltip, minPEnabledControls)}
+          {#snippet adaptivePEnabledControls()}
+            <SowSlider
+              label={i18n.t.settings.llm.sampling.adaptiveTargetLabel}
+              tooltip={i18n.t.settings.llm.sampling.adaptiveTargetTip}
+              bind:value={settingsStore.localLlm.adaptiveTarget}
+              min={0}
+              max={1}
+              step={0.01}
+              precision={2}
+              accentColor="cyan"
+              onChange={() => settingsStore.saveLocalLlm()}
+            />
+            <SowSlider
+              label={i18n.t.settings.llm.sampling.adaptiveDecayLabel}
+              tooltip={i18n.t.settings.llm.sampling.adaptiveDecayTip}
+              bind:value={settingsStore.localLlm.adaptiveDecay}
+              min={0}
+              max={0.99}
+              step={0.01}
+              precision={2}
+              accentColor="cyan"
+              onChange={() => settingsStore.saveLocalLlm()}
+            />
+          {/snippet}
+          {@render samplerGroup('adaptivePEnabled', 'Adaptive-P', i18n.t.settings.llm.sampling.adaptiveTip, adaptivePEnabledControls)}
+          {#snippet topNSigmaEnabledControls()}
+            <SowSlider
+              ariaLabel="Top-nσ"
+              class="lg:pl-48"
+              showInput={true}
+              bind:value={settingsStore.localLlm.topNSigma}
+              min={0.1}
+              max={10}
+              step={0.1}
+              precision={1}
+              accentColor="cyan"
+              onChange={() => settingsStore.saveLocalLlm()}
+            />
+          {/snippet}
+          {@render samplerGroup('topNSigmaEnabled', 'Top-nσ', i18n.t.settings.llm.sampling.sigmaValueTip, topNSigmaEnabledControls)}
+          {#snippet dynamicTempEnabledControls()}
             <SowSlider
               label={i18n.t.settings.llm.sampling.dynMinLabel}
               tooltip={i18n.t.settings.llm.sampling.dynMinTooltip}
@@ -1711,8 +1914,9 @@
               accentColor="cyan"
               onChange={() => settingsStore.saveLocalLlm()}
             />
-          </div>
-          <div class="flex flex-col gap-4 min-w-0">
+          {/snippet}
+          {@render samplerGroup('dynamicTempEnabled', i18n.t.settings.llm.sampling.tempSection, i18n.t.settings.llm.sampling.dynMinTooltip, dynamicTempEnabledControls)}
+          {#snippet xtcEnabledControls()}
             <SowSlider
               label={i18n.t.settings.llm.sampling.xtcProbLabel}
               tooltip={i18n.t.settings.llm.sampling.xtcProbTooltip}
@@ -1735,8 +1939,9 @@
               accentColor="cyan"
               onChange={() => settingsStore.saveLocalLlm()}
             />
-          </div>
-          <div class="flex flex-col gap-4 min-w-0">
+          {/snippet}
+          {@render samplerGroup('xtcEnabled', 'XTC', i18n.t.settings.llm.sampling.xtcProbTooltip, xtcEnabledControls)}
+          {#snippet dryEnabledControls()}
             <SowSlider
               label={i18n.t.settings.llm.sampling.dryMultLabel}
               tooltip={i18n.t.settings.llm.sampling.dryMultTooltip}
@@ -1770,7 +1975,19 @@
               accentColor="cyan"
               onChange={() => settingsStore.saveLocalLlm()}
             />
-          </div>
+            <SowSlider
+              label="DRY Penalty Last N"
+              tooltip={i18n.t.settings.llm.sampling.dryWindowTip}
+              bind:value={settingsStore.localLlm.dryPenaltyLastN}
+              min={0}
+              max={32768}
+              step={1}
+              precision={0}
+              accentColor="cyan"
+              onChange={() => settingsStore.saveLocalLlm()}
+            />
+          {/snippet}
+          {@render samplerGroup('dryEnabled', 'DRY', i18n.t.settings.llm.sampling.dryMultTooltip, dryEnabledControls)}
         </div>
       </SettingsCard>
     </div>

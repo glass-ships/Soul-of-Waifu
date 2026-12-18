@@ -95,6 +95,9 @@ export interface ChatViewTranslations {
   newChatMemoryCleared: string;
   newChatMemoryClearFail: string;
   newBranchSummaryTitle: string;
+  newBranchRebuildAction: string;
+  newBranchRebuild: string;
+  newBranchRebuildFailed: string;
   newBranchSummaryText: string;
   newBranchMemoryTitle: string;
   newBranchMemoryText: string;
@@ -228,7 +231,7 @@ export const ruChatview: ChatViewTranslations = {
   newChatSummaryYes: 'Перенести',
   newChatSummaryNo: 'Не надо',
   newChatMemoryTitle: 'Память нового чата',
-  newChatMemoryText: 'Начать с чистого листа, включая вкладку «Узы», или перенести память из текущего чата?',
+  newChatMemoryText: 'Начать с чистой Soul Memory, включая «Узы», или перенести её из текущего чата? Сводка переносится отдельно и может содержать события из старого чата.',
   newChatMemoryFresh: 'Начать с чистой',
   newChatMemoryCopy: 'Перенести из текущего',
   newChatCarriedSummary: 'Саммари перенесено в новый чат',
@@ -238,9 +241,12 @@ export const ruChatview: ChatViewTranslations = {
   newChatMemoryCleared: 'Новый чат начат с чистой памятью, включая «Узы»',
   newChatMemoryClearFail: 'Не удалось очистить память: {error}',
   newBranchSummaryTitle: 'Перенести саммари в ветку?',
+  newBranchRebuildAction: 'Создать саммари',
+  newBranchRebuild: 'Старое саммари может включать события после развилки. Создать новое по сообщениям ветки через выбранную модель?',
+  newBranchRebuildFailed: 'Ветка сохранена без саммари. Сжатие можно повторить в инспекторе контекста.',
   newBranchSummaryText: 'В исходном чате есть саммари. Перенести его в новую ветку как отправную точку истории?',
   newBranchMemoryTitle: 'Память новой ветки',
-  newBranchMemoryText: 'Начать новую ветку с чистой памятью этого чата или скопировать накопленную память (факты, топики, дневник)? Общая память персонажа не затрагивается.',
+  newBranchMemoryText: 'Начать ветку с чистой Soul Memory или перенести память до точки ветвления? Сводка переносится отдельно.',
   newBranchCarriedSummary: 'Саммари перенесено в новую ветку',
   newBranchCarriedMemory: 'Память перенесена в новую ветку (файлов: {count})',
   newBranchMemoryCleared: 'Память этой ветки очищена — общая память персонажа сохранена',
@@ -371,7 +377,7 @@ export const enChatview: ChatViewTranslations = {
   newChatSummaryYes: 'Carry over',
   newChatSummaryNo: 'Skip',
   newChatMemoryTitle: 'New chat Soul Memory',
-  newChatMemoryText: 'Start from scratch, including Bonds, or carry over memory from the current chat?',
+  newChatMemoryText: 'Start with fresh Soul Memory, including Bonds, or carry it over from this chat? The summary is a separate choice and may contain past events.',
   newChatMemoryFresh: 'Start clean',
   newChatMemoryCopy: 'Copy from current',
   newChatCarriedSummary: 'Summary carried into the new chat',
@@ -381,9 +387,12 @@ export const enChatview: ChatViewTranslations = {
   newChatMemoryCleared: 'New chat started with clean memory, including Bonds',
   newChatMemoryClearFail: 'Failed to clear memory: {error}',
   newBranchSummaryTitle: 'Carry over summary to branch?',
+  newBranchRebuildAction: 'Generate summary',
+  newBranchRebuild: 'The old summary may include later events. Generate a new one from the branch history using the selected model?',
+  newBranchRebuildFailed: 'Branch saved without a summary. Retry compression in the context inspector.',
   newBranchSummaryText: 'The source chat has a summary. Carry it over into the new branch as the story starting point?',
   newBranchMemoryTitle: 'New branch Soul Memory',
-  newBranchMemoryText: 'Start the new branch with a clean chat memory or carry over memory (facts, topics, diary) from the current chat? The character-wide memory is not erased.',
+  newBranchMemoryText: 'Start the branch with fresh Soul Memory or carry over memory up to the branching point? The summary is a separate choice.',
   newBranchCarriedSummary: 'Summary carried into the new branch',
   newBranchCarriedMemory: 'Memory carried into the new branch ({count} files)',
   newBranchMemoryCleared: 'Branch memory cleared - character-wide memory kept',

@@ -19,27 +19,8 @@ fn get_system_status() -> SystemStatus {
         gpu_backend: "CUDA / Vulkan (Auto-detected)".to_string(),
     }
 }
-#[cfg(target_os = "linux")]
-fn configure_linux_webkit_env() {
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() {
-        return;
-    }
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty())
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("wayland"));
-    let nvidia = std::fs::read_dir("/sys/class/drm").is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            std::fs::read_to_string(entry.path().join("device/vendor"))
-                .is_ok_and(|vendor| vendor.trim() == "0x10de")
-        })
-    });
-    if wayland || nvidia {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-    }
-}
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(target_os = "linux")]
-    configure_linux_webkit_env();
     std::panic::set_hook(Box::new(|info| {
         let payload = info
             .payload()
@@ -84,7 +65,6 @@ pub fn run() {
         }
         SetUnhandledExceptionFilter(Some(seh_crash_handler));
     }
-    crate::services::native_runtime::ensure_dll_path();
     let mut context = tauri::generate_context!();
     if let Some(data_root) = crate::services::PathResolver::preferred_data_root() {
         context.config_mut().app.app_directories_override =
@@ -119,12 +99,27 @@ pub fn run() {
         } else {
             builder
         };
+        #[cfg(target_os = "linux")]
+        let builder = builder.on_page_load(|webview, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                if let Err(error) = webview.with_webview(|platform| {
+                    use webkit2gtk::{WebContextExt, WebViewExt};
+                    if let Some(context) = platform.inner().context() {
+                        context.set_spell_checking_languages(&["ru_RU", "en_US"]);
+                        context.set_spell_checking_enabled(true);
+                    }
+                }) {
+                    eprintln!("Failed to configure spell checking: {error}");
+                }
+            }
+        });
         builder
         .setup(|app| {
             let app_data = app.path().app_data_dir().ok();
             let resources = app.path().resource_dir().ok();
             crate::services::PathResolver::init(app_data, resources);
             crate::services::AppLogger::init();
+            crate::services::native_runtime::ensure_dll_path();
             if let Ok(root) = app.path().app_data_dir() {
                 crate::services::AppLogger::info(
                     "storage",
@@ -256,7 +251,7 @@ pub fn run() {
             commands::companion::open_companion_menu_window,
             commands::companion::close_companion_menu_window,
             commands::companion::get_companion_character,
-            commands::companion::take_companion_menu_payload,
+            commands::companion::companion_menu_ready,
             commands::companion::send_companion_menu_action,
             commands::companion::update_companion_hitboxes,
             commands::companion::set_companion_click_through,
@@ -284,6 +279,7 @@ pub fn run() {
             commands::memory::generate_diary_entry,
             commands::memory::update_soul_memory,
             commands::memory::commit_memory_update,
+            commands::memory::apply_soul_memory_batch,
             commands::memory::open_memory_folder,
             commands::memory::delete_soul_memory_file,
             commands::memory::create_soul_memory_topic,
@@ -303,6 +299,16 @@ pub fn run() {
             commands::vrm::vrm_server_stop,
             commands::vrm::vrm_server_get_status,
             commands::vrm::vrm_get_model_url,
+            services::voice::voice_import,
+            services::voice::voice_remove_profile,
+            services::voice::device::voice_devices,
+            services::voice::device::voice_benchmark,
+            services::voice::device::voice_configure,
+            services::voice::playback::voice_begin,
+            services::voice::playback::voice_control,
+            services::stt_engine::voice_confirm_speech,
+            services::voice::playback::voice_drain,
+            commands::tts_stt::fish_voices,
             commands::tts_stt::tts_speak,
             commands::tts_stt::tts_speak_chunk,
             commands::tts_stt::tts_concat_chunks,
@@ -320,6 +326,7 @@ pub fn run() {
             commands::tts_stt::stt_start_listening,
             commands::tts_stt::stt_stop_listening,
             commands::tts_stt::stt_get_audio_devices,
+            commands::tts_stt::stt_binary,
             commands::tts_stt::stt_transcribe_pcm,
             commands::tts_stt::stt_list_models,
             commands::tts_stt::stt_download_pack,

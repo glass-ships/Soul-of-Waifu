@@ -28,7 +28,7 @@ import { evaluateVariableTurn, type VariableDiffItem } from '../agents/variable-
 import { addItemToList, removeItemFromList, parseItemNameAndQty, hydrateCustomItemMetadata, clearCustomItemMetadata } from '../utils/item-analyzer';
 import { playPickupSound } from '../utils/rpg-audio';
 import { seedVariablesState, migrateVariablesState } from '../utils/variable-utils';
-import { chatSendWithTools, sendViaActiveProvider, resolveLocalEndpoint, sendSummary, sendSummaryDetailed, looksLikeContextOverflow, REASONING_EFFORT_TO_BUDGET, resolveChatProvider as resolveChatProviderFromNames } from '../api/chat-client';
+import { looksLikeVisionRejection, chatSendWithTools, sendViaActiveProvider, resolveLocalEndpoint, sendSummary, sendSummaryDetailed, looksLikeContextOverflow, REASONING_EFFORT_TO_BUDGET, resolveChatProvider as resolveChatProviderFromNames } from '../api/chat-client';
 import {
   resolveTranslateEngine,
   normalizeTranslateTarget,
@@ -89,7 +89,6 @@ import {
   CHAT_SUMMARY_MIN_OUTPUT_TOKENS,
   CHAT_SUMMARY_MIN_CHUNK_TOKENS,
   CHAT_SUMMARY_TURNS,
-  CHAT_TOPIC_PREVIEW_CHARS,
   CHAT_TOPIC_TRUNC_CHARS,
   CHAT_USER_TRUNC_CHARS,
   CHAT_VARIABLE_HISTORY_TOTAL_CHARS,
@@ -177,8 +176,11 @@ export interface CharacterItem {
   supertonic_lang?: string;
   supertonic_sid?: number;
   supertonic_speed?: number;
+  fish_model?: string;
+  fish_speed?: number;
   tts_volume?: number;
   rvc_enabled?: boolean;
+  rvc_strict?: boolean;
   rvc_file?: string;
   rvc_f0up_key?: number;
   rvc_index_rate?: number;
@@ -841,7 +843,10 @@ class ChatStore {
       this.observedReplyTokens,
     ),
   );
-  lastAssembledPrompt = $state<AssembledPrompt | null>(null);
+  private lastAssembly = $state<{key:string; prompt:AssembledPrompt} | null>(null);
+  private get assemblyKey(){ return JSON.stringify([this.activeCharacterId,this.activeChatId,this.contextMaxTokens,this.chatMaxOutputTokens]); }
+  get lastAssembledPrompt(){return this.lastAssembly?.key===this.assemblyKey ? this.lastAssembly.prompt : null}
+  set lastAssembledPrompt(prompt:AssembledPrompt|null){this.lastAssembly=prompt?{key:this.assemblyKey,prompt}:null}
 
 
   loreRuntimeState: LoreRuntimeState = {};
@@ -893,18 +898,19 @@ class ChatStore {
       const memoryBlocks: string[] = [];
       if (enableMemory) {
         const parts: string[] = [];
-        const memMd = (memoryStore.charName === char.name ? memoryStore.memoryMd : '') || '';
-        const usrMd = (memoryStore.charName === char.name ? memoryStore.userMd : '') || '';
+        const scoped = memoryStore.hasLoadedMemory(char.name, chatId);
+        const memMd = scoped ? memoryStore.memoryMd : '';
+        const usrMd = scoped ? memoryStore.userMd : '';
         const memCapped = memMd.trim().length > CHAT_MEMORY_TRUNC_CHARS ? clipTextSafe(memMd.trim(), CHAT_MEMORY_TRUNC_CHARS) + '\n…[MEMORY TRUNCATED]' : memMd.trim();
         const usrCapped = usrMd.trim().length > CHAT_USER_TRUNC_CHARS ? clipTextSafe(usrMd.trim(), CHAT_USER_TRUNC_CHARS) + '\n…[USER TRUNCATED]' : usrMd.trim();
         if (memCapped) parts.push(`[CHARACTER PSYCHOLOGY & COGNITIVE CACHE]\n${memCapped}`);
         if (usrCapped) parts.push(`[USER PROFILE & RELATIONSHIP HISTORIC METADATA]\n${usrCapped}`);
 
 
-        if (memoryStore.charName === char.name && memoryStore.chatId === chatId && memoryStore.lastSentTopicsText.trim()) {
-          parts.push(`[RELEVANT DEEP MEMORY TOPICS — from the last send; preview cannot re-run retrieval]\n${memoryStore.lastSentTopicsText.trim()}`);
+        if (scoped && memoryStore.lastSentTopicsText.trim()) {
+          parts.push(...memoryStore.lastSentTopicsText.split(/\n\n(?=--- \[(?:DEEP MEMORY|DIARY ENTRY):)/));
         }
-        if (parts.length > 0) memoryBlocks.push(parts.join('\n\n'));
+        memoryBlocks.push(...parts);
       }
 
       const note = directorNoteOverride !== undefined ? directorNoteOverride : (this.directorNote || '');
@@ -946,7 +952,8 @@ class ChatStore {
         sowVariables: shard?.sow_variables || [],
         variablesState: session?.variables_state || {},
         summaryText: session?.summary_text || '',
-  history: this.buildPromptHistory(undefined, excludeUserId),
+      history: this.buildPromptHistory(undefined, excludeUserId),
+      historyCounter: text => tokenStore.count(text),
       pendingUserText: previewUserText,
       imageAttachments: previewAtt.images.length > 0 ? previewAtt.images : undefined,
       lorebooks: userData?.lorebooks || {},
@@ -974,9 +981,12 @@ class ChatStore {
   }
 
 
+  private previewKey = '';
   private previewCache: AssembledPrompt | null = null;
 
   currentAssembledPrompt = $derived.by(() => {
+    const key = this.assemblyKey;
+    if(this.previewKey!==key){this.previewCache=null; this.previewKey=key;}
     if (this.isStreaming || this.stoppingTurn) return this.previewCache;
     const out = this.getAssembledPrompt('');
     if (out) this.previewCache = out;
@@ -1243,8 +1253,11 @@ class ChatStore {
         }
       }
 
+      const coveredThrough = Number(session.last_summarized_sequence) || 0;
+      let healedCoverage = 0;
       let seqIndex = 1;
       for (const m of healed) {
+        if (m.sequence_number > 0 && m.sequence_number <= coveredThrough && content[m.message_id]) healedCoverage = seqIndex;
         if (m.sequence_number !== seqIndex) {
           needsHeal = true;
           m.sequence_number = seqIndex;
@@ -1258,6 +1271,7 @@ class ChatStore {
           newChatContent[m.message_id] = m;
         }
         session.chat_content = newChatContent;
+        if (coveredThrough > 0) session.last_summarized_sequence = healedCoverage;
         charactersStore.rebuildChatHistory(session);
         void charactersStore.saveActiveShard().catch((err) =>
           appLogger.warn('chat', `self-heal shard save failed: ${shortErr(err)}`),
@@ -1843,7 +1857,7 @@ class ChatStore {
         } else if (!vision) {
           fileBlocks.push(attachmentNoVisionNotice(a.name));
         } else {
-          fileBlocks.push(attachmentImageMarker(a.name));
+          throw new Error('ATTACHMENT_IMAGE_UNREADABLE');
         }
       } else {
         fileBlocks.push(attachmentTextBlock(a.name, a.text || ''));
@@ -2230,6 +2244,7 @@ class ChatStore {
       apiKeys: api?.apiKeys || {},
       baseUrls: api?.baseUrls || {},
       models: api?.models || {},
+      useEndpointSamplers: llm?.useEndpointSamplers === true,
       localEndpoint: resolveLocalEndpoint(llm?.serverEndpoint),
       temperature: llm?.temperature ?? CHAT_DEFAULT_TEMPERATURE,
       topP: llm?.topP ?? CHAT_DEFAULT_TOP_P,
@@ -2240,6 +2255,21 @@ class ChatStore {
       reasoningEffort: llm?.reasoningEffort || 'medium',
       enableReasoningMode: llm?.enableReasoningMode ?? false,
       enableAdvancedSampling: llm?.enableAdvancedSampling ?? false,
+      minPEnabled: llm?.minPEnabled,
+      dynamicTempEnabled: llm?.dynamicTempEnabled,
+      xtcEnabled: llm?.xtcEnabled,
+      topKEnabled: llm?.topKEnabled,
+      topK: llm?.topK,
+      repeatEnabled: llm?.repeatEnabled,
+      repeatPenalty: llm?.repeatPenalty,
+      repeatLastN: llm?.repeatLastN,
+      dryPenaltyLastN: llm?.dryPenaltyLastN,
+      dryEnabled: llm?.dryEnabled,
+      adaptivePEnabled: llm?.adaptivePEnabled,
+      adaptiveTarget: llm?.adaptiveTarget,
+      adaptiveDecay: llm?.adaptiveDecay,
+      topNSigmaEnabled: llm?.topNSigmaEnabled,
+      topNSigma: llm?.topNSigma,
       minP: llm?.minP,
       dynamicTempMin: llm?.dynamicTempMin,
       dynamicTempMax: llm?.dynamicTempMax,
@@ -2261,6 +2291,10 @@ class ChatStore {
     const t = i18n.t.chat.providerErrors;
     const fill = (tpl: string, extra?: Record<string, string>) =>
       tpl.replace('{provider}', activeProvider).replaceAll('{code}', extra?.code || '').replaceAll('{detail}', extra?.detail || '').replaceAll('{msg}', extra?.msg || '');
+    if (msg === 'ATTACHMENT_IMAGE_UNREADABLE') return t.imageUnreadable;
+    if (looksLikeVisionRejection(err)) {
+      return fill(activeProvider === 'Local LLM' ? t.localVision : t.providerVision);
+    }
     if (msg.startsWith('NEEDS_KEY:')) {
       const provider = msg.slice('NEEDS_KEY:'.length) || activeProvider;
       return t.needsKey.replace('{provider}', provider);
@@ -2505,6 +2539,7 @@ class ChatStore {
     sendAtt?: ResolvedSendAttachments,
 
     isolatedLore?: boolean,
+    excludeDerivedMemory = false,
   ) {
     const activeProvider = this.resolveChatProvider();
     const shard: any = charactersStore.activeShard;
@@ -2514,14 +2549,15 @@ class ChatStore {
     const userData: any = (settingsStore as any).userData;
     const char: any = this.activeCharacter;
     const modules: any = (settingsStore as any).modules;
-    const enableMemory = Boolean(modules?.enableSoulMemory);
+    const enableMemory = Boolean(modules?.enableSoulMemory) && !excludeDerivedMemory;
     const enginePersonas = this.resolveEnginePersonas(shard, userData);
 
     const memoryBlocks: string[] = [];
     if (enableMemory && char?.name) {
       const parts: string[] = [];
-      const memMd = (memoryStore.charName === char.name ? memoryStore.memoryMd : '') || '';
-      const usrMd = (memoryStore.charName === char.name ? memoryStore.userMd : '') || '';
+      const scoped = memoryStore.hasLoadedMemory(char.name, chatId);
+      const memMd = scoped ? memoryStore.memoryMd : '';
+      const usrMd = scoped ? memoryStore.userMd : '';
       const memCapped = memMd.trim().length > CHAT_MEMORY_TRUNC_CHARS ? clipTextSafe(memMd.trim(), CHAT_MEMORY_TRUNC_CHARS) + '\n…[MEMORY TRUNCATED]' : memMd.trim();
       const usrCapped = usrMd.trim().length > CHAT_USER_TRUNC_CHARS ? clipTextSafe(usrMd.trim(), CHAT_USER_TRUNC_CHARS) + '\n…[USER TRUNCATED]' : usrMd.trim();
       if (memCapped) {
@@ -2534,7 +2570,7 @@ class ChatStore {
         if (extra && extra.trim()) parts.push(extra.trim());
       }
       if (parts.length > 0) {
-        memoryBlocks.push(parts.join('\n\n'));
+        memoryBlocks.push(...parts);
       }
     }
 
@@ -2563,8 +2599,10 @@ class ChatStore {
         : null,
       sowVariables: shard?.sow_variables || [],
       variablesState: session?.variables_state || {},
-      summaryText: session?.summary_text || '',
+      summaryText: excludeDerivedMemory && Number(session?.last_summarized_sequence) >=
+        Number(session?.chat_content?.[excludeId]?.sequence_number ?? 0) ? '' : session?.summary_text || '',
       history: this.buildPromptHistory(excludeId, excludeUserId),
+      historyCounter: text => tokenStore.count(text),
       pendingUserText: [prompt, ...(sendAtt?.fileBlocks || [])].filter((s) => s && s.trim()).join('\n\n'),
       imageAttachments: sendAtt?.images && sendAtt.images.length > 0 ? sendAtt.images : undefined,
       lorebooks: userData?.lorebooks || {},
@@ -2586,7 +2624,7 @@ class ChatStore {
       loreState: isolatedLore ? JSON.parse(JSON.stringify(this.loreRuntimeState)) : this.loreRuntimeState,
       timeContext,
     });
-    this.lastAssembledPrompt = assembled;
+    if (this.activeChatId===chatId && this.activeCharacter?.name===char?.name) this.lastAssembledPrompt = assembled;
 
     return {
       activeProvider,
@@ -2792,15 +2830,14 @@ class ChatStore {
     let liveTts = false;
     try {
       const modules: any = (settingsStore as any).modules;
-      const enableMemory = Boolean(modules?.enableSoulMemory);
+      const regenerate = opts.persistAppend === false;
+      const enableMemory = Boolean(modules?.enableSoulMemory) && !regenerate;
       const activeChar = this.activeCharacter;
       const extraMemoryBlocks: string[] = [];
 
       if (enableMemory && activeChar?.name) {
         const cId = charactersStore.activeShard?.current_chat || 'default';
-        if (memoryStore.charName !== activeChar.name || memoryStore.chatId !== cId || !memoryStore.memoryMd) {
-          await memoryStore.loadMemory(activeChar.name, cId);
-        }
+        await memoryStore.loadMemory(activeChar.name, cId);
         const recentContext = this.messages.slice(-CHAT_RAG_RECENT_TURNS).map((m) => (m.text || '').trim()).filter(Boolean).join('\n').slice(-CHAT_RAG_CONTEXT_CHARS);
         const promptPart = (opts.prompt || '').trim();
         const ragQuery = `${recentContext}\n${promptPart}`.trim().slice(-CHAT_RAG_QUERY_CHARS);
@@ -2815,25 +2852,22 @@ class ChatStore {
             const topicBlocks = hits.map((h) => {
               const degradedTag = h.degraded ? ' [lexical-fallback]' : '';
               if (h.id.toLowerCase().startsWith('diary_')) {
-                const preview = h.content.length > CHAT_TOPIC_PREVIEW_CHARS ? '... ' + h.content.slice(-CHAT_TOPIC_PREVIEW_CHARS) : h.content;
-                return `--- [DIARY ENTRY: ${h.title}]${degradedTag} ---\n${preview.trim()}`;
+                return `--- [DIARY ENTRY: ${h.title}]${degradedTag} ---\n${h.content.trim()}`;
               }
               const body = h.content.length > CHAT_TOPIC_TRUNC_CHARS ? h.content.slice(0, CHAT_TOPIC_TRUNC_CHARS) + '\n…[TOPIC TRUNCATED]' : h.content;
               return `--- [DEEP MEMORY: ${h.title}]${degradedTag} ---\n${body.trim()}`;
             });
-            const topicsBlock = `[RELEVANT DEEP MEMORY TOPICS]\n${topicBlocks.join('\n\n')}`;
-            extraMemoryBlocks.push(topicsBlock);
-
-
-            memoryStore.lastSentTopicsText = topicsBlock;
-          } else {
-            memoryStore.lastSentTopicsText = '';
+            extraMemoryBlocks.push(...topicBlocks);
           }
         } catch (err) {
           appLogger.warn('chat', `SoulMemory RAG search error: ${shortErr(err)}`);
         }
       }
 
+      if (isTauri() && activeProvider === 'Open AI') {
+        const history = this.buildPromptHistory(opts.excludeId ?? charMessage.id, opts.excludeUserId);
+        await tokenStore.exactBatch(history.slice(-1500).map(m => m.content));
+      }
       const built = this.assembleTurn(
         opts.prompt,
         directorNote || '',
@@ -2841,13 +2875,15 @@ class ChatStore {
         extraMemoryBlocks,
         opts.excludeUserId,
         await this.resolveTurnAttachments(opts, activeProvider, activeChar?.name || ''),
+        undefined,
+        regenerate,
       );
       let { assembled, snapshot, sessionId, shard, chatId, session, char } = built;
 
 
 
 
-      if (await this.compactIfNeeded(assembled)) {
+      if (!regenerate && await this.compactIfNeeded(assembled)) {
         const rebuilt = this.assembleTurn(
           opts.prompt,
           directorNote || '',
@@ -2872,7 +2908,12 @@ class ChatStore {
       } catch (err) {
         appLogger.debug('chat', `lore rerank skipped: ${shortErr(err)}`);
       }
-      this.lastAssembledPrompt = assembled;
+      if (this.activeChatId===chatId && this.activeCharacter?.name===char?.name) this.lastAssembledPrompt = assembled;
+      if (char?.name && memoryStore.hasLoadedMemory(char.name, chatId)) {
+        memoryStore.lastSentTopicsText = assembled.systemBlocks
+          .filter((block) => /^--- \[(?:DEEP MEMORY|DIARY ENTRY):/.test(block.content))
+          .map((block) => block.content).join('\n\n');
+      }
       try {
         const macros = getLastMacroResolution();
         appLogger.info(
@@ -2883,7 +2924,7 @@ class ChatStore {
         );
       } catch {}
 
-      if (enableMemory && assembled.mergedSystem) {
+      if (char?.name && settingsStore.modules.enableSoulMemory && assembled.mergedSystem) {
         let macroHeader = '';
         try {
           const macros = getLastMacroResolution();
@@ -2901,7 +2942,9 @@ class ChatStore {
           macroHeader = '';
         }
         void memoryStore.saveLastPrompt(
-          `${macroHeader}=== MERGED SYSTEM PROMPT ===\n${assembled.mergedSystem}\n\n=== FINAL USER TEXT ===\n${assembled.finalUserText}`
+          `${macroHeader}=== MERGED SYSTEM PROMPT ===\n${assembled.mergedSystem}\n\n=== FINAL USER TEXT ===\n${assembled.finalUserText}`,
+          char.name,
+          chatId,
         );
       }
 
@@ -3491,6 +3534,7 @@ class ChatStore {
       apiKeys: api?.apiKeys || {},
       baseUrls: api?.baseUrls || {},
       models: api?.models || {},
+      useEndpointSamplers: llm?.useEndpointSamplers === true,
       localEndpoint: resolveLocalEndpoint(llm?.serverEndpoint),
       temperature: 0.3,
       topP: 0.9,
@@ -3896,7 +3940,7 @@ class ChatStore {
     this.summarizeInFlight = true;
     try {
       const result = await this.summarizeDeltaViaLlm(mode);
-      if (!result) return '';
+      if (!result || charactersStore.activeShard !== shard || this.activeChatId !== chatId) return '';
       await charactersStore.summarizeActiveChat(result.text, chatId, result.coveredUntil);
       if (session) session.summary_text = result.text;
       return result.text;
@@ -3996,7 +4040,9 @@ class ChatStore {
       void ttsStore.invalidateMessageAudio(this.activeCharacter.name, msgId);
     }
 
-    await charactersStore.switchVariantInActiveShard(msgId, dirNum);
+    if (await charactersStore.switchVariantInActiveShard(msgId, dirNum) !== null) {
+      void soulMemoryUpdateAfterResponse();
+    }
     void broadcastWebBridgeEvent('message_variant_changed', {
       character: this.activeCharacter?.name || '',
       id: msgId,
@@ -4366,7 +4412,9 @@ class ChatStore {
       if (emoResolved.clean !== trimmed) msg.text = emoResolved.clean;
     }
     try {
-      await charactersStore.editMessageInActiveShard(msgId, msg.text);
+      if (await charactersStore.editMessageInActiveShard(msgId, msg.text)) {
+        void soulMemoryUpdateAfterResponse();
+      }
     } catch (err) {
       appLogger.warn('chat', `edit message persist failed: ${shortErr(err)}`);
       sow_toast(i18n.t.chat.persistFailText, i18n.t.chat.persistFailTitle, 'warning', 5000);
@@ -4453,16 +4501,11 @@ class ChatStore {
     try {
       const shardAfter: any = charactersStore.activeShard;
       const chatIdAfter: string = shardAfter?.current_chat || 'default';
-      const sessionAfter = shardAfter?.chats?.[chatIdAfter];
       const charAfter: string =
         shardAfter?.character_name || this.activeCharacter?.name || charNameForBroadcast;
-      if (sessionAfter && charAfter) {
-        const { rewindLocalMemoryTracker } = await import('../soul-memory-agent');
-        rewindLocalMemoryTracker(
-          charAfter,
-          chatIdAfter,
-          Object.keys(sessionAfter.chat_content || {}).length,
-        );
+      if (charAfter && settingsStore.modules.enableSoulMemory) {
+        await memoryStore.loadMemory(charAfter, chatIdAfter);
+        void soulMemoryUpdateAfterResponse(charAfter, chatIdAfter);
       }
     } catch (err) {
       appLogger.warn('chat', `memory tracker rewind failed: ${shortErr(err)}`);
@@ -4503,12 +4546,17 @@ class ChatStore {
     const t = i18n.t.chatview;
     const oldSummary: string = (charactersStore.activeShard?.chats?.[currentChatId]?.summary_text || '').trim();
 
+    const source = charactersStore.activeShard?.chats?.[currentChatId];
+    const coverage = Number(source?.last_summarized_sequence) || 0;
+    const needsRebuild = idx < this.messages.length - 1 &&
+      (!coverage || coverage > Number(this.messages[idx].sequence_number) ||
+       coverage >= Number(this.messages[idx + 1].sequence_number));
     let carrySummary = false;
     if (oldSummary) {
       carrySummary = await dialogStore.confirm(
-        t.newBranchSummaryTitle || t.newChatSummaryTitle,
-        t.newBranchSummaryText || t.newChatSummaryText,
-        t.newChatSummaryYes,
+        needsRebuild ? t.newBranchRebuildAction : t.newBranchSummaryTitle || t.newChatSummaryTitle,
+        needsRebuild ? t.newBranchRebuild : t.newBranchSummaryText || t.newChatSummaryText,
+        needsRebuild ? t.newBranchRebuildAction : t.newChatSummaryYes,
         t.newChatSummaryNo,
       );
     }
@@ -4527,6 +4575,9 @@ class ChatStore {
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const branchName = `${t.branchNamePrefix || i18n.t.chat.runtime.branchNameDefault} ${timeStr}`;
 
+    await charactersStore.flushWrites();
+    if (this.activeChatId !== currentChatId || this.messages[idx]?.id !== msgId ||
+        charactersStore.activeShard?.character_name !== targetCharName) return;
     let newChatId = '';
     if (isTauri()) {
       try {
@@ -4535,8 +4586,9 @@ class ChatStore {
 
         const shard: any = charactersStore.activeShard;
         const session = shard?.chats?.[newChatId];
+        if (!session || shard.current_chat !== newChatId) throw new Error('Branch reload failed');
         if (session) {
-          if (!carrySummary && session.summary_text) {
+          if ((!carrySummary || needsRebuild) && (session.summary_text || session.last_summarized_sequence)) {
             session.summary_text = '';
             session.last_summarized_sequence = 0;
             await charactersStore.saveActiveShard();
@@ -4583,7 +4635,8 @@ class ChatStore {
           }
         }
       } catch (err) {
-        appLogger.warn('chat', `branchChat IPC failed, fallback to local clone: ${shortErr(err)}`);
+        sow_toast(t.toasts.branchCreateFail.replace('{error}', shortErr(err)), t.toasts.chatTitle, 'error');
+        return;
       }
     }
 
@@ -4591,8 +4644,6 @@ class ChatStore {
       const currentChat = charactersStore.activeShard.chats[currentChatId];
       if (currentChat) {
         newChatId = `branch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const userTurns = this.messages.slice(0, idx + 1).filter((m) => m.sender === 'user').length;
-        const clonedHistory = (currentChat.chat_history || []).slice(0, userTurns);
         const clonedContent: Record<string, any> = {};
         for (let i = 0; i <= idx; i++) {
           const m = this.messages[i];
@@ -4603,22 +4654,25 @@ class ChatStore {
         const forkAnchor = this.messages[idx] as any;
         const forkVars = forkAnchor?.variables_state_snapshot || forkAnchor?.variables_state_before;
         const forkMaxSeq = Math.max(0, ...Object.values(clonedContent).map((m: any) => m.sequence_number || 0));
-        const summaryStale = (currentChat.last_summarized_sequence || 0) > forkMaxSeq;
+        const summaryStale = needsRebuild || (currentChat.last_summarized_sequence || 0) > forkMaxSeq;
         charactersStore.activeShard.chats[newChatId] = {
           name: branchName,
           created_at: new Date().toISOString(),
-          current_emotion: currentChat.current_emotion || 'neutral',
+          current_emotion: this.messages.slice(0, idx + 1).reverse().find(m => m.emotion)?.emotion || 'neutral',
           summary_text: carrySummary && !summaryStale ? (currentChat.summary_text || '') : '',
           last_summarized_sequence: carrySummary && !summaryStale ? (currentChat.last_summarized_sequence || 0) : 0,
-          chat_history: clonedHistory,
+          chat_history: [],
           chat_content: clonedContent,
-          variables_state: { ...(forkVars || currentChat.variables_state || {}) },
+          variables_state: { ...(idx === this.messages.length - 1 ? currentChat.variables_state :
+            forkAnchor.variables_state_snapshot ?? this.messages[idx + 1]?.variables_state_before ?? forkVars ?? {}) },
+          author_notes: currentChat.author_notes,
           item_metadata: { ...((currentChat as any).item_metadata || {}) },
-          variable_history: Array.isArray((currentChat as any).variable_history) ? [...(currentChat as any).variable_history] : [],
+          variable_history: idx === this.messages.length - 1 && Array.isArray((currentChat as any).variable_history) ? [...(currentChat as any).variable_history] : [],
           is_branch: true,
           parent_chat_id: currentChatId,
           fork_message_id: msgId,
         };
+        charactersStore.rebuildChatHistory(charactersStore.activeShard.chats[newChatId]);
         charactersStore.activeShard.current_chat = newChatId;
         await charactersStore.saveActiveShard();
         this.messages = this.messages.slice(0, idx + 1);
@@ -4664,13 +4718,17 @@ class ChatStore {
       }
     }
 
-    if (carrySummary) {
+    if (this.activeChatId !== newChatId || charactersStore.activeShard?.character_name !== targetCharName) return;
+    if (carrySummary && needsRebuild) {
+      const rebuilt = await this.regenerateSummaryViaLlm('full').catch(() => '');
+      if (!rebuilt) sow_toast(t.newBranchRebuildFailed, t.toasts.chatTitle, 'warning');
+    } else if (carrySummary && charactersStore.activeShard?.chats?.[newChatId]?.summary_text) {
       sow_toast(t.newBranchCarriedSummary || t.newChatCarriedSummary, t.toasts.chatTitle, 'info');
     }
 
+    if (this.activeChatId !== newChatId || charactersStore.activeShard?.character_name !== targetCharName) return;
     try {
-      memoryStore.charName = targetCharName;
-      memoryStore.chatId = newChatId;
+      memoryStore.lastSentTopicsText = '';
       await memoryStore.loadMemory(targetCharName, newChatId);
     } catch {}
 
@@ -4805,8 +4863,6 @@ class ChatStore {
       const charName: string =
         (shard as any)?.character_name || this.activeCharacter?.name || '';
       if (charName) {
-        const { resetLocalMemoryTracker } = await import('../soul-memory-agent');
-        resetLocalMemoryTracker(charName, chatId);
         if (isTauri()) {
           const { commitMemoryUpdate } = await import('../ipc');
           await commitMemoryUpdate(charName, chatId, 0);
@@ -4833,10 +4889,6 @@ class ChatStore {
         appLogger.warn('chat', `summary reset save failed: ${shortErr(err)}`);
       }
     }
-    try {
-      const { resetLocalMemoryTracker } = await import('../soul-memory-agent');
-      resetLocalMemoryTracker(charName, chatId);
-    } catch {}
     memoryStore.lastSentTopicsText = '';
     if (!isTauri()) {
       memoryStore.memoryMd = '';
@@ -4935,6 +4987,19 @@ class ChatStore {
         if (character && this.activeCharacter.name !== character) return;
         this.stopStreaming();
       });
+      const refreshMemoryAfterWebMutation = async (character: string) => {
+        try {
+          const shardAfter: any = charactersStore.activeShard;
+          const chatIdAfter: string = shardAfter?.current_chat || this.activeChatId || 'default';
+          const charAfter: string = shardAfter?.character_name || this.activeCharacter?.name || character;
+          if (charAfter && settingsStore.modules.enableSoulMemory) {
+            await memoryStore.loadMemory(charAfter, chatIdAfter);
+            void soulMemoryUpdateAfterResponse(charAfter, chatIdAfter);
+          }
+        } catch (e) {
+          appLogger.warn('chat', `memory refresh after web mutation failed: ${shortErr(e)}`);
+        }
+      };
       await listen<{ character: string; id: string }>('web_bridge:message_deleted', async (event) => {
         const { character, id } = event.payload;
         if (character && this.activeCharacter.name !== character) return;
@@ -4944,6 +5009,7 @@ class ChatStore {
         } catch (e) {
           appLogger.warn('chat', `reload after web delete failed: ${shortErr(e)}`);
         }
+        await refreshMemoryAfterWebMutation(character);
       });
       await listen<{ character: string; id: string; text: string }>('web_bridge:message_edited', async (event) => {
         const { character, id, text } = event.payload;
@@ -4959,7 +5025,34 @@ class ChatStore {
         } catch (e) {
           appLogger.warn('chat', `reload after web edit failed: ${shortErr(e)}`);
         }
+        await refreshMemoryAfterWebMutation(character);
       });
+      await listen<{ character: string; id: string; text: string; chat_id?: string; current?: number; total?: number }>(
+        'web_bridge:message_variant_changed',
+        async (event) => {
+          const { character, id, text, current } = event.payload;
+          if (character && this.activeCharacter.name !== character) return;
+          const msg = this.messages.find((m) => m.id === id);
+          if (msg) {
+            msg.text = text;
+            if (typeof current === 'number' && Array.isArray(msg.variants) && current >= 1 && current <= msg.variants.length) {
+              msg.currentVariantIndex = current - 1;
+              const variant = msg.variants[current - 1] as any;
+              if (variant && typeof variant === 'object' && variant.variant_id) {
+                msg.current_variant_id = variant.variant_id;
+              }
+            }
+            delete this.translationView[id];
+            msg.translation = undefined;
+          }
+          try {
+            await charactersStore.reloadActiveShard();
+          } catch (e) {
+            appLogger.warn('chat', `reload after web variant change failed: ${shortErr(e)}`);
+          }
+          await refreshMemoryAfterWebMutation(character);
+        },
+      );
       await listen<{ character: string; persona_id: string }>('web_bridge:persona_switch', async (event) => {
         const { character, persona_id } = event.payload;
         if (!persona_id) return;

@@ -21,7 +21,7 @@ import { settingsStore } from './settings.svelte';
 import { tokenStore } from './tokens.svelte';
 import type { CharacterItem } from './chat.svelte';
 export type { CharacterItem };
-import type { CharacterShard, CharactersIndex } from '../types/contracts';
+import type { CharacterShard, CharactersIndex, ShardChatSession } from '../types/contracts';
 const SHARDS_MIRROR_KEY = 'sow_shards_v3';
 interface ShardsMirror {
   index: CharactersIndex;
@@ -132,6 +132,10 @@ class CharactersStore {
 
   private writeQueue: Promise<void> = Promise.resolve();
 
+  async flushWrites(): Promise<void> {
+    await this.writeQueue;
+  }
+
   private enqueueWrite<T>(op: () => Promise<T>): Promise<T> {
     const run = this.writeQueue.then(op);
     this.writeQueue = run.then(
@@ -179,9 +183,14 @@ class CharactersStore {
       supertonic_lang: shard?.supertonic_lang,
       supertonic_sid: shard?.supertonic_sid,
       supertonic_speed: shard?.supertonic_speed,
+      fish_model: shard?.fish_model, fish_speed: shard?.fish_speed,
       tts_volume: (shard as any)?.tts_volume,
       rvc_enabled: shard?.rvc_enabled,
       rvc_file: shard?.rvc_file,
+      rvc_strict: (shard as any)?.rvc_strict,
+      rvc_f0up_key: shard?.rvc_f0up_key,
+      rvc_index_rate: shard?.rvc_index_rate,
+      rvc_protect: shard?.rvc_protect,
       current_sow_system_mode: shard?.current_sow_system_mode,
       expression_images_folder: shard?.expression_images_folder,
       sowlive_model: shard?.sowlive_model,
@@ -632,6 +641,7 @@ class CharactersStore {
           timestamp: opts.timestamp ?? Date.now(),
           variablesStateBefore: opts.variablesStateBefore,
           extra: {
+            ...(opts.variablesStateSnapshot ? { variables_state_snapshot: opts.variablesStateSnapshot } : {}),
             ...(opts.attachments && opts.attachments.length > 0 ? { attachments: opts.attachments } : {}),
             ...(opts.toolUses && opts.toolUses.length > 0 ? { tool_uses: opts.toolUses } : {}),
             ...(opts.extra || {}),
@@ -656,6 +666,14 @@ class CharactersStore {
           }
           chat.chat_content[created.message_id] = created as any;
           this.rebuildChatHistory(chat);
+        }
+        if (created && opts.extra?.source === 'companion') {
+          try {
+            const { emitTo } = await import('@tauri-apps/api/event');
+            await emitTo('main', 'companion-message-saved', { charName: targetCharName, chatId: activeChatId, message: created });
+          } catch (error) {
+            console.warn('[CharactersStore] Companion chat sync failed', error);
+          }
         }
         return created;
       } catch (err) {
@@ -688,6 +706,7 @@ class CharactersStore {
           rolledBack = true;
         }
         delete chat.chat_content[messageId];
+        this.invalidateSummaryForMessage(chat, removed.sequence_number);
 
         this.rebuildChatHistory(chat);
         this.rewindSummaryCoverage(chat);
@@ -878,6 +897,7 @@ class CharactersStore {
 
     targetMsg.current_variant_id = targetMsg.variants[newIdx].variant_id;
     targetMsg.thought = targetMsg.variants[newIdx].thought;
+    this.invalidateSummaryForMessage(chat, targetMsg.sequence_number);
 
     this.rebuildChatHistory(chat);
     await this.saveActiveShard();
@@ -910,6 +930,7 @@ class CharactersStore {
       chat.current_emotion = newEmotion;
     }
 
+    this.invalidateSummaryForMessage(chat, targetMsg.sequence_number);
     this.rebuildChatHistory(chat);
     await this.saveActiveShard();
     return true;
@@ -1025,6 +1046,7 @@ class CharactersStore {
     });
     targetMsg.current_variant_id = newVariantId;
     targetMsg.thought = newThought;
+    this.invalidateSummaryForMessage(chat, targetMsg.sequence_number);
     if (newEmotion) {
       targetMsg.emotion = newEmotion;
       chat.current_emotion = newEmotion;
@@ -1033,6 +1055,13 @@ class CharactersStore {
     this.rebuildChatHistory(chat);
     await this.saveActiveShard();
     return newVariantId;
+  }
+
+  private invalidateSummaryForMessage(chat: ShardChatSession, sequence: number): void {
+    if (chat.last_summarized_sequence > 0 && sequence <= chat.last_summarized_sequence) {
+      chat.summary_text = '';
+      chat.last_summarized_sequence = 0;
+    }
   }
 
   rebuildChatHistory(chat: any): void {

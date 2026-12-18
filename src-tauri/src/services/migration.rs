@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use crate::services::app_logger::AppLogger;
 use crate::services::backup::BackupService;
@@ -10,6 +10,7 @@ pub const CURRENT_DATA_FORMAT: u32 = 4;
 pub const LEGACY_DATA_FORMAT: u32 = 1;
 const MANIFEST_REL: &str = "app/configuration/data_version.json";
 const LOG_TARGET: &str = "migration";
+const SETTINGS_STEP: &str = "003-carry-over-2-5-1-settings";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DataVersionManifest {
     pub data_format_version: u32,
@@ -85,7 +86,7 @@ fn registry() -> &'static [Step] {
             run: migrate_character_shards,
         },
         Step {
-            id: "003-carry-over-2-5-1-settings",
+            id: SETTINGS_STEP,
             from: 3,
             to: 4,
             description: "settings.json: carry 2.5.1 theme, summary prompt, model directory and provider models over to their v3 homes",
@@ -241,6 +242,7 @@ impl MigrationRunner {
         "anthropic_model",
         "gemini_model",
         "mistral_model",
+        "mistral_model_endpoint",
         "deepseek_model",
         "grok_model",
         "qwen_model",
@@ -371,20 +373,18 @@ impl MigrationRunner {
             safety_snapshot: snapshot,
         }
     }
-    pub fn migrate_restored_legacy() -> (Vec<String>, Vec<String>) {
-        let steps: [(&str, u32, u32, StepFn); 3] = [
+    pub fn migrate_restored_legacy(
+        restored_settings: Option<&Path>,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let steps: [(&str, u32, u32, StepFn); 2] = [
             ("001-annotate-soul-memory", 1, 2, migrate_soul_memory_defaults),
             ("002-stamp-character-shards", 2, 3, migrate_character_shards),
-            ("003-carry-over-2-5-1-settings", 3, 4, migrate_settings_v2),
         ];
         let mut manifest = Self::read_manifest();
         let mut applied: Vec<String> = Vec::new();
         let mut notes: Vec<String> = Vec::new();
         for (id, from, to, run) in steps {
-            if manifest.applied_steps.iter().any(|s| s == id) {
-                continue;
-            }
-            if manifest.data_format_version > from {
+            if manifest.applied_steps.iter().any(|s| s == id) || manifest.data_format_version > from {
                 match run() {
                     Ok(()) => {
                         AppLogger::info(
@@ -419,6 +419,16 @@ impl MigrationRunner {
                 }
             }
         }
+        if let Some(path) = restored_settings {
+            migrate_settings_file(path).map_err(|error| format!("{SETTINGS_STEP}: {error}"))?;
+            applied.push(SETTINGS_STEP.to_string());
+            if !manifest.applied_steps.iter().any(|id| id == SETTINGS_STEP) {
+                manifest.applied_steps.push(SETTINGS_STEP.to_string());
+            }
+            if manifest.data_format_version == 3 {
+                manifest.data_format_version = 4;
+            }
+        }
         if applied.is_empty() && notes.is_empty() {
             notes.push("data already at the current format, nothing to convert".to_string());
         }
@@ -427,7 +437,7 @@ impl MigrationRunner {
         if let Err(e) = Self::write_manifest(&manifest) {
             notes.push(format!("manifest stamp failed: {}", e));
         }
-        (applied, notes)
+        Ok((applied, notes))
     }
     fn safety_snapshot(reason: &str) -> Option<String> {
         let groups: Vec<String> = crate::services::backup::BACKUP_GROUPS
@@ -564,7 +574,7 @@ fn migrate_character_shards() -> Result<(), String> {
     );
     Ok(())
 }
-fn write_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     PathResolver::ensure_parent_dir(path).map_err(|e| e.to_string())?;
     StorageService::atomic_write_json(path, value).map_err(|e| e.to_string())
 }
@@ -591,22 +601,13 @@ const V3_THEME_IDS: &[&str] = &[
 ];
 fn migrate_settings_v2() -> Result<(), String> {
     let path = PathResolver::resolve_write("app/configuration/settings.json");
-    if !path.exists() {
-        return Ok(());
-    }
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(());
-    };
-    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        AppLogger::warn(
-            LOG_TARGET,
-            "settings.json is unreadable; the 2.5.1 carry-over left it untouched.",
-        );
-        return Ok(());
-    };
-    let Some(root) = doc.as_object_mut() else {
-        return Ok(());
-    };
+    if path.exists() { migrate_settings_file(&path) } else { Ok(()) }
+}
+fn migrate_settings_file(path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let mut doc: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| error.to_string())?;
+    let root = doc.as_object_mut().ok_or("settings.json must contain a JSON object")?;
     let legacy = {
         let Some(ms) = root.get("main_settings").and_then(|v| v.as_object()) else {
             return Ok(());
@@ -642,13 +643,13 @@ fn migrate_settings_v2() -> Result<(), String> {
             "openrouter",
         ] {
             let legacy_key = format!("{}_model", provider);
-            if let Some(model) = ms
-                .get(&legacy_key)
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            {
-                provider_models.push((provider.to_string(), model));
+            let model_at = |key: &str| ms.get(key).and_then(|v| v.as_str())
+                .map(str::trim).filter(|s| !s.is_empty());
+            let model = model_at(&legacy_key).or_else(|| {
+                if provider == "mistral" { model_at("mistral_model_endpoint") } else { None }
+            });
+            if let Some(model) = model {
+                provider_models.push((provider.to_string(), model.to_string()));
             }
         }
         let prompt_summary = ms
@@ -714,12 +715,10 @@ fn migrate_settings_v2() -> Result<(), String> {
             }
         }
     }
-    write_json(&path, &doc)?;
+    write_json(path, &doc)?;
     let mut patch: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
-    if let Some(t) = theme.as_ref() {
-        patch.insert("sow_window_theme".to_string(), Some(t.clone()));
-    }
+
     if let Some(dir) = models_dir.as_ref() {
         patch.insert("sow_models_dir".to_string(), Some(dir.clone()));
     }

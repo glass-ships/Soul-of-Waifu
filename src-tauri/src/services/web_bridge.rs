@@ -1033,6 +1033,9 @@ impl WebBridgeService {
             "/static/style.css" | "/style.css" => {
                 return make_response("text/css; charset=utf-8", STYLE_CSS.as_bytes());
             }
+            "/static/markdown.js" | "/markdown.js" => {
+                return make_response("application/javascript; charset=utf-8", include_bytes!("../../web_client/markdown.js"));
+            }
             "/static/script.js" | "/script.js" => {
                 return make_response("application/javascript; charset=utf-8", SCRIPT_JS.as_bytes());
             }
@@ -2025,6 +2028,7 @@ impl WebBridgeService {
                     let mut new_idx = 0usize;
                     let mut total = 1usize;
                     let mut char_name_out = String::new();
+                    let mut resolved_cid = String::new();
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(body_str) {
                         let char_name = val["character"].as_str().unwrap_or("");
                         char_name_out = char_name.to_string();
@@ -2032,6 +2036,7 @@ impl WebBridgeService {
                         if let Ok(mut shard) = StorageService::get_character_shard(char_name) {
                             let req_cid = val["chat_id"].as_str();
                             let current_chat = Self::resolve_chat_for(char_name, req_cid);
+                            resolved_cid = current_chat.clone();
                             if let Some(session) = shard.chats.get_mut(&current_chat) {
                                 if let Some(m) = session.chat_content.get_mut(msg_id) {
                                     total = m.variants.len();
@@ -2076,6 +2081,20 @@ impl WebBridgeService {
                             "character": char_name_out,
                             "emotion": emo
                         }));
+                        if let Some(app) = {
+                            let st = get_bridge_state().read().unwrap();
+                            st.app_handle.clone()
+                        } {
+                            use tauri::Emitter;
+                            let _ = app.emit("web_bridge:message_variant_changed", serde_json::json!({
+                                "character": char_name_out,
+                                "id": msg_id,
+                                "text": new_text,
+                                "chat_id": resolved_cid,
+                                "current": new_idx + 1,
+                                "total": total
+                            }));
+                        }
                     }
                     let body = serde_json::json!({
                         "status": "ok",

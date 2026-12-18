@@ -14,6 +14,7 @@ import {
 } from '../api/structured-output';
 import { getExternalTools } from '../tools/registry';
 import type { CompanionAction, CompanionDecisionPayload, CompanionMood } from '../stores/companion.svelte';
+import { companionSystemPolicy } from './soul-sense';
 export const COMPANION_ACTIONS: readonly CompanionAction[] = [
   'speak',
   'idle',
@@ -26,6 +27,11 @@ export const COMPANION_MOODS: readonly CompanionMood[] = [
   'playful', 'relaxed', 'sleepy', 'melancholy', 'excited',
 ];
 export interface CompanionBrainInput {
+  candidateId?: string;
+  candidateIds?: string[];
+  profile?: string;
+  runtimeContext?: string;
+  memoryContext?: string;
   characterName: string;
   userName: string;
   characterDescription?: string;
@@ -171,6 +177,8 @@ export type CompanionVisionState = 'none' | 'attached' | 'unsupported';
 
 export interface CompanionBrainResult {
   decision: CompanionDecisionPayload;
+  profile?: string;
+  defer?: boolean;
 
   fellBackToHeuristic?: boolean;
 
@@ -219,11 +227,21 @@ export function toolArgHints(allowedTools: string[]): string[] {
 }
 
 export function buildCompanionSystemPrompt(input: CompanionBrainInput): string {
-  const desc = input.characterDescription?.trim();
+  if (input.candidateId) return [
+    companionSystemPolicy,
+    'This is an unsolicited interruption, never a direct reply. Default to idle. Do not assume the user has spoken. React to earlier visual estimates only as impressions. Distinguish the depicted events from the user’s actions and avoid spoilers. Generic praise, curiosity, encouragement, asking for updates and merely being friendly are insufficient.',
+    'Choose one opportunity from the current evidence, or stay silent. Past topics may be revisited only if the new event makes them relevant. Do not repeat a reply already in the dialogue.',
+    'Use the actual character card and relationship to judge interest, dislike, humor and social distance. Tags are guesses. You need not help, ask a question or mention the event literally. Never use tools.',
+    'First identify a personal connection from the card or a specific shared experience. If none, choose idle. If reserved, consider micro_react. If you dislike the topic, never feign enthusiasm. Respect refusal, avoid assistant habits, and make any words unmistakably your own.',
+    'Return exactly one JSON object. Start with profile (array of up to three integer indices of relevant character card lines, starting at 0), then connection (interest, relationship, boundary or none), then action:  idle to dismiss, defer to reconsider once after new evidence, micro_react for an expression, speak for one short conversational thought. grounded_in: array with the exact selected candidate_id. emotion: a single available mood. spoken_response: only for speak, at most two sentences and 280 characters.',
+    'If this could be said by any character, prefer idle. Do not invent past conversations, promises, efforts or memories. An achievement alone is not a request for praise. A greeting alone does not justify an interruption.',
+    'Available moods: ' + COMPANION_MOODS.join(', '),
+    input.profile ? 'Cached character excerpts (return an empty profile array): ' + input.profile : 'Select only relevant card indices for personality, preferences or communication style. Use [] if unknown.',
+    input.lang === 'ru' ? 'Speak in Russian.' : 'Speak in English.',
+  ].join('\n');
   const hints = toolArgHints(input.allowedTools);
   return [
-    `You are ${input.characterName}, a companion living on ${input.userName}'s desktop.`,
-    desc ? `About you: ${desc}` : '',
+    companionSystemPolicy,
     '',
     'You are NOT a chat assistant. You exist beside whatever the user is doing and',
     'you mostly stay quiet. Speak only when there is a real reason to.',
@@ -237,6 +255,7 @@ export function buildCompanionSystemPrompt(input: CompanionBrainInput): string {
     `  "action": one of ${COMPANION_ACTIONS.map((a) => `"${a}"`).join(' | ')},`,
     '  "spoken_response": "required only for action=speak; one or two sentences",',
     '  "inner_thought_text": "required only for action=inner_thought; one short sentence",',
+    '  "grounded_in": ["candidate event id when speaking proactively"],',
     '  "emotion": one of ' + COMPANION_MOODS.map((m) => `"${m}"`).join(' | '),
     `  "tool_name": "required only for action=use_tool; one of: ${input.allowedTools.join(', ') || '(none available)'}`,
     '  "tool_args": {}',
@@ -250,50 +269,49 @@ export function buildCompanionSystemPrompt(input: CompanionBrainInput): string {
     `- tool_args must be an object. If you cannot fill it in, choose "${'idle'}" instead.`,
     '- After a tool runs, its short result appears in [TOOL RESULT, step N/6]: use it for the next step or answer and stop.',
     '- If [VISION] says an image is attached, you can see the user\'s screen: describe only what is actually in it, and stay quiet if it is nothing worth commenting on.',
-    '- Never claim to remember something the event log does not contain.',
+    '- Use dialogue and memory for shared history. You may react to earlier screen estimates as impressions. Distinguish what was depicted from what the user did. Avoid spoilers and never turn a possible cause into a fact.',
     '- Never claim to see the screen unless [VISION] says an image is attached.',
     '- Never repeat secrets, passwords, tokens or card numbers, even if they appear in the log.',
     '- Most of the time the right action is "idle" or "micro_react".',
-    '- Speak ONLY when one of these holds: (1) the user addressed you or a tool result awaits delivery; (2) [TRIGGER] starts with "idle heartbeat" AND minutes_since_user_interaction >= 2 — the host only consults you once your speaking pause has elapsed, so a quiet idle moment IS a reason to say something short (when [OVERDUE] is present, prefer a short line over another idle); (3) a DRIVE match is stated in the trigger. Otherwise reply idle (or [SILENT]).',
+    '- Never output SoulSense headers, internal keys, metadata or event logs. Use this information silently. [SOULSENSE] is the authoritative present state. Distinguish user words, direct observation, tool result, memory, character card and inference; never relabel one as another.',
+    '- A window title or foreground category shows an open app, not the user task. Only a user statement names a goal.',
+    '- A plan is not a result: a launch confirms an attempt, while success or failure needs a separate result. If the outcome is unknown, say so.',
+    '- A user correction replaces the earlier focus and cancels its expectations. Do not return to the corrected topic without a new basis.',
+    '- If the user asks why you thought something, answer from attention_basis; if there is no basis, admit the assumption. If the screen is unavailable, state that and use the last known tool result when relevant.',
+    '- A memory fact with [ref: ...] is traceable; a legacy fact without a reference has no invented provenance. A newer explicit correction supersedes an older conflicting fact.',
+    '- If [VISION] says image_input is unsupported or screen_share is remote_denied, do not describe the screen; you may use a non-screen fact already present.',
+    input.candidateId
+      ? '- Proactive speech must describe the supplied candidate and return grounded_in containing its exact event ID. Do not select use_tool. Prefer silence when the interruption has little value.'
+      : '- Use the explicit user request or the actual result of their action as the basis for speech.',
     '- If [RECENT CONVERSATION] shows the user actively chatting right now, stay idle unless they addressed you.',
     '- spoken_response: at most two sentences, about 280 characters, in the reply language.',
     '- Never select "sleepy" unless sleeping=true.',
-    '- SILENCE PROTOCOL: to say nothing, reply with exactly [SILENT] and nothing else. It is the only allowed non-JSON reply, and it is preferred over filler speech.',
+    '- For silence use action idle in the JSON object.',
   ]
     .filter((line) => line !== '')
     .join('\n');
 }
 
 
+function cardLines(input: CompanionBrainInput): string[] {
+  return (input.characterDescription || '').split(/\n+|(?<=[.!?])\s+/u).map(line => line.trim()).filter(Boolean);
+}
+
 export function buildCompanionUserPrompt(
   input: CompanionBrainInput,
   vision: CompanionVisionState = 'none',
 ): string {
-  const v = typeof input.valence === 'number' ? input.valence.toFixed(2) : '0.00';
-  const a = typeof input.arousal === 'number' ? input.arousal.toFixed(2) : '0.00';
   const lines: string[] = [
     `[NOW] ${(() => { const d = new Date(); const p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}${d.getTimezoneOffset() <= 0 ? '+' : '-'}${p(Math.floor(Math.abs(d.getTimezoneOffset()) / 60))}:${p(Math.abs(d.getTimezoneOffset()) % 60)}`; })()} (local PC time, not UTC)`,
     `[TRIGGER] ${input.trigger}`,
     '[STATE]',
-    `  energy=${Math.round(input.energy * 100)}%`,
-    `  affect valence=${v} arousal=${a} lonely=${input.lonely === true}`,
-    `  mood=${input.mood} sleeping=${input.isSleeping}`,
-    `  minutes_since_my_last_speech=${Number.isFinite(input.minutesSinceLastSpeech) ? Math.round(input.minutesSinceLastSpeech) : 'never (this session)'}`,
-    `  minutes_since_user_interaction=${Number.isFinite(input.minutesSinceLastInteraction) ? Math.round(input.minutesSinceLastInteraction) : '0'}`,
+     `  mood=${input.mood} sleeping=${input.isSleeping}`,
   ];
-  if (typeof input.speakGapMin === 'number' && input.speakGapMin > 0) {
-    const gap = input.speakGapMin;
-    lines.push(`  speak_cadence_minutes=${gap}`);
-    const quiet = input.minutesSinceLastSpeech;
-    const idle = input.minutesSinceLastInteraction;
-    if (idle >= 2 && ((!Number.isFinite(quiet)) || quiet >= gap * 2)) {
-      lines.push(
-        Number.isFinite(quiet)
-          ? `[OVERDUE] silent for ${Math.round(quiet)}m vs ~${gap}m cadence — say something short now`
-          : '[OVERDUE] you have not spoken yet this session and the user has been idle — greet them briefly',
-      );
-    }
-  }
+  const identity = input.candidateId ? cardLines(input).map((text, index) => index + ': ' + text).join('\n') : input.characterDescription;
+  lines.push(`[CHARACTER IDENTITY] ${input.characterName}: ${identity || ''}`);
+  if (input.candidateId) lines.push('[CANDIDATE EVENT ID] ' + input.candidateId);
+  if (input.runtimeContext) lines.push(input.runtimeContext);
+  if (input.memoryContext) lines.push(input.memoryContext);
   if (input.ownThoughts) {
     lines.push(input.ownThoughts);
   }
@@ -326,7 +344,7 @@ export function buildCompanionUserPrompt(
       lines.push(`  - ${String(d).slice(0, 180)}`);
     }
   }
-  lines.push('', 'Decide.');
+  lines.push('', input.candidateId ? 'No one is asking you to reply. What would this character actually choose? Return the decision JSON only.' : 'Decide.');
   return lines.join('\n');
 }
 
@@ -361,6 +379,9 @@ export function parseCompanionDecision(
   const thought = String(obj.thought || '').trim().slice(0, 300);
 
   const payload: CompanionDecisionPayload = { thought, action };
+  if (Array.isArray(obj.grounded_in)) {
+    payload.grounded_in = obj.grounded_in.filter((id: unknown): id is string => typeof id === 'string').slice(0, 5);
+  }
   if (emotion) payload.emotion = emotion;
 
   if (action === 'speak') {
@@ -588,6 +609,9 @@ export function validateCompanionDecision(
     : undefined;
 
   const payload: CompanionDecisionPayload = { thought, action: action as CompanionAction };
+  if (Array.isArray(o.grounded_in)) {
+    payload.grounded_in = o.grounded_in.filter((id): id is string => typeof id === 'string').slice(0, 5);
+  }
   if (emotion) payload.emotion = emotion;
 
   if (action === 'speak') {
@@ -641,12 +665,10 @@ export function buildCompanionEnvironmentBlock(env: {
   const daypart = hour >= 5 && hour < 12 ? 'morning' : hour >= 12 && hour < 18 ? 'afternoon' : hour >= 18 && hour < 23 ? 'evening' : 'night';
 
 
-  const quiet = env.quietMinutes < 0 ? 'never' : `${Math.round(env.quietMinutes)}m`;
   return [
     '[COMPANION_ENVIRONMENT]',
     `time_of_day=${daypart} sleeping=${env.isSleeping} drowsy=${env.isDrowsy}`,
-    `mood=${env.mood} energy=${Math.round(env.energy * 100)}% affect=${env.valence.toFixed(2)}/${env.arousal.toFixed(2)} lonely=${env.lonely}`,
-    `idle=${Math.round(env.idleMinutes)}m quiet=${quiet}`,
+    `mood=${env.mood}`,
   ].join('\n');
 }
 
@@ -694,9 +716,6 @@ export function heuristicDecision(input: CompanionBrainInput): CompanionDecision
   const base: CompanionDecisionPayload = { thought: '', action: 'idle' };
   if (input.isSleeping) {
     return { ...base, thought: 'Asleep.', emotion: 'sleepy' };
-  }
-  if (input.minutesSinceLastSpeech > 25 && input.minutesSinceLastInteraction > 25) {
-    return { ...base, action: 'micro_react', emotion: 'relaxed' };
   }
   return { ...base, action: 'idle' };
 }
@@ -746,7 +765,23 @@ export async function decideCompanionAction(
       temperature: opts?.temperature ?? 0.3,
 
 
-      jsonSchema: { name: COMPANION_DECISION_SCHEMA_NAME, schema: COMPANION_DECISION_JSON_SCHEMA },
+      jsonSchema: input.candidateId ? {
+        name: 'companion_initiative',
+        schema: {
+          type: 'object',
+          properties: {
+            profile: { type: 'array', items: { type: 'integer' } },
+            connection: { type: 'string', enum: ['interest', 'relationship', 'boundary', 'none'] },
+            action: { type: 'string', enum: ['idle', 'defer', 'micro_react', 'speak'] },
+            grounded_in: { type: 'array', minItems: 1, maxItems: 1, items: { type: 'string', enum: input.candidateIds || [input.candidateId] } },
+            emotion: { type: 'string', enum: [...COMPANION_MOODS] },
+            spoken_response: { type: 'string' },
+
+          },
+          required: ['profile', 'connection', 'action', 'grounded_in'],
+          additionalProperties: false,
+        },
+      } : { name: COMPANION_DECISION_SCHEMA_NAME, schema: COMPANION_DECISION_JSON_SCHEMA },
     });
   };
 
@@ -764,6 +799,19 @@ export async function decideCompanionAction(
 
 
 
+    if (input.candidateId) {
+      const obj = repairJson(raw).obj as Record<string, unknown> | undefined;
+      if (obj && ['speak', 'idle', 'defer', 'micro_react'].includes(String(obj.action))) {
+        const defer = obj.action === 'defer';
+        const abstain = obj.connection !== 'interest' && obj.connection !== 'relationship';
+        const checked = validateCompanionDecision({ ...obj, action: defer || (abstain && obj.action === 'speak') ? 'idle' : obj.action }, []);
+        const lines = cardLines(input);
+        const excerpts = Array.isArray(obj.profile) ? obj.profile.filter(Number.isInteger)
+          .map(index => lines[index]?.slice(0, 160)).filter(Boolean) : [];
+        if (checked.ok && checked.payload) return { decision: checked.payload, defer: defer && !abstain, profile: excerpts.slice(0, 3).join(' | ') };
+      }
+      return { decision: heuristicDecision(input), fellBackToHeuristic: true, modelError: 'INVALID_INITIATIVE' };
+    }
     const maxAttempts = Math.max(
       1,
       Math.min(opts?.maxAttempts ?? COMPANION_MAX_DECISION_ATTEMPTS, COMPANION_MAX_DECISION_ATTEMPTS),

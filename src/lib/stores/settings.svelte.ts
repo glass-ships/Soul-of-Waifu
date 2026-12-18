@@ -1,12 +1,13 @@
 import { i18n, type Language } from '../i18n/translations.svelte';
 import { getSettings, saveSettings, getApiKeys, saveApiKeys, isTauri, invokeSafe, toggleWebServerIpc, getWebServerStatusIpc, regenerateWebServerTokenIpc, detectSystemGpuInfo, getSystemHardwareInfo, broadcastWebBridgeEvent, ambientSetOutput, normalizeCudaVariant, type CudaVariant } from '../ipc';
 import type { WebServerStatus } from '../types/contracts';
-import { serializeLocalLlmForDisk, applyLocalLlmFromDisk } from '../utils/llm-settings-io';
+import { inferSamplerSwitches, serializeLocalLlmForDisk, applyLocalLlmFromDisk } from '../utils/llm-settings-io';
 import { serializeTranslatorForDisk, applyTranslatorFromDisk } from '../utils/translation-settings-io';
 import { serializeToolsForDisk, applyToolsFromDisk } from '../utils/tool-settings-io';
 import { serializeModulesForDisk, applyModulesFromDisk, normalizeSoulMemoryParts } from '../utils/module-settings-io';
 import type { SoulMemoryParts } from '../utils/module-settings-io';
 import { serializeApiProvidersExtForDisk, applyApiProvidersExtFromDisk } from '../utils/api-ext-settings-io';
+import { defaultVoiceConfig } from '../utils/voice-config';
 import { serializeSystemExtForDisk, applySystemExtFromDisk, normalizeSttEngine, STT_ENGINE_DEFAULT, type SttEngine } from '../utils/system-ext-settings-io';
 import {
   serializeLlmPresetsForDisk, applyLlmPresetsFromDisk,
@@ -51,8 +52,10 @@ export interface SystemSettings {
   audioOutputDevice: string;
   ttsVoicingMode: 'Voice Everything' | 'Voice Only Quotes' | 'Voice Dialogue Lines' | 'Ignore Asterisks' | 'Voice Outside Quotes' | 'Custom Regex' | 'Custom Regex (Keep)';
   ttsCustomRegex: string;
+  voiceConfig: import('../utils/voice-config').VoiceConfig;
   ttsAutoSpeak: boolean;
   sttEngine: SttEngine;
+  discordRpcEnabled: boolean;
   hardware: {
     ramGb: number;
     gpuName: string;
@@ -95,7 +98,9 @@ export interface LocalLlmSettings {
   enableFlashAttention: boolean;
   enableReasoningMode: boolean;
   gpuLayers: number;
-  cpuMoeLayers: number;
+  cpuMoeLayers: number; moeCacheMib:number; moeCacheCpuShare:number;
+  microBatchSize: number;
+  valueCacheType: string;
   promptBatchSize: number;
   cpuThreads: number;
   customArgs: string;
@@ -108,7 +113,23 @@ export interface LocalLlmSettings {
   draftMax: number;
   mmprojEnabled: boolean;
   mmprojFile: string;
+  useEndpointSamplers: boolean;
   enableAdvancedSampling: boolean;
+  adaptivePEnabled: boolean;
+  adaptiveTarget: number;
+  adaptiveDecay: number;
+  topNSigmaEnabled: boolean;
+  topNSigma: number;
+  minPEnabled: boolean;
+  dynamicTempEnabled: boolean;
+  xtcEnabled: boolean;
+  topKEnabled: boolean;
+  topK: number;
+  repeatEnabled: boolean;
+  repeatPenalty: number;
+  repeatLastN: number;
+  dryPenaltyLastN: number;
+  dryEnabled: boolean;
   minP: number;
   dynamicTempMin: number;
   dynamicTempMax: number;
@@ -128,7 +149,6 @@ export interface ToolCallingSettings {
   enabledTools: Record<string, boolean>;
   enableMcp: boolean;
   mcpServerUrl: string;
-  companion_require_approval: boolean;
   toolPermissions: Record<string, ToolPermissionLevel>;
   actionPermissions: Record<string, boolean>;
   appAliases: Record<string, string>;
@@ -139,9 +159,6 @@ export interface ToolCallingSettings {
   searxng_public: boolean;
 }
 export type ToolPermissionLevel = 'auto' | 'ask' | 'deny';
-export interface CompanionSettings {
-  requireApprovalForEveryAction: boolean;
-}
 export interface SowModulesSettings {
   enableSowSystem: boolean;
   targetFps: '30 FPS' | '60 FPS' | '120 FPS';
@@ -243,7 +260,6 @@ export const DEFAULT_TOOL_CALLING_SETTINGS: ToolCallingSettings = {
   },
   enableMcp: false,
   mcpServerUrl: 'http://127.0.0.1:8000',
-  companion_require_approval: true,
   toolPermissions: {
     web_search: 'auto',
     browse_web: 'ask',
@@ -284,8 +300,10 @@ const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   audioOutputDevice: 'default',
   ttsVoicingMode: 'Voice Everything',
   ttsCustomRegex: '',
+  voiceConfig: { ...defaultVoiceConfig },
   ttsAutoSpeak: true,
   sttEngine: STT_ENGINE_DEFAULT,
+  discordRpcEnabled: true,
   hardware: {
     ramGb: 0,
     gpuName: '',
@@ -347,13 +365,31 @@ const DEFAULT_API_SETTINGS: ApiProviderSettings = {
   },
   openrouterSearch: ''
 };
+const OPTIONAL_SAMPLER_DEFAULTS = {
+  topKEnabled: false,
+  topK: 64,
+  repeatEnabled: false,
+  repeatPenalty: 1.05,
+  repeatLastN: 256,
+  dryPenaltyLastN: 0,
+  adaptivePEnabled: false,
+  adaptiveTarget: 0.55,
+  adaptiveDecay: 0.9,
+  topNSigmaEnabled: false,
+  topNSigma: 2.5,
+} as const;
 export const REFERENCE_ADVANCED_SAMPLING = {
+  ...OPTIONAL_SAMPLER_DEFAULTS,
+  minPEnabled: true,
+  dynamicTempEnabled: false,
+  xtcEnabled: false,
+  dryEnabled: false,
   minP: 0.05,
-  dynamicTempMin: 0.75,
-  dynamicTempMax: 1.25,
-  xtcProbability: 0.5,
+  dynamicTempMin: 0,
+  dynamicTempMax: 0,
+  xtcProbability: 0,
   xtcThreshold: 0.1,
-  dryMultiplier: 0.8,
+  dryMultiplier: 0,
   dryBase: 1.75,
   dryAllowedLength: 2,
 } as const;
@@ -376,8 +412,10 @@ export const DEFAULT_LLM_SETTINGS: LocalLlmSettings = {
   enableFlashAttention: true,
   enableReasoningMode: true,
   gpuLayers: 99,
-  cpuMoeLayers: 0,
-  promptBatchSize: 2048,
+  cpuMoeLayers: 0, moeCacheMib:0, moeCacheCpuShare:0,
+  microBatchSize: 512,
+  valueCacheType: 'auto',
+  promptBatchSize: 512,
   cpuThreads: 0,
   customArgs: '',
   mainGpu: -1,
@@ -389,13 +427,35 @@ export const DEFAULT_LLM_SETTINGS: LocalLlmSettings = {
   draftMax: 16,
   mmprojEnabled: false,
   mmprojFile: '',
+  useEndpointSamplers: false,
   enableAdvancedSampling: false,
   ...REFERENCE_ADVANCED_SAMPLING,
 };
+const ORIGINAL_PRESET_DEFAULTS = {
+  ...DEFAULT_LLM_SETTINGS,
+  dynamicTempEnabled: true,
+  xtcEnabled: true,
+  dryEnabled: true,
+  adaptiveTarget: 0.6,
+  dynamicTempMin: 0.75,
+  dynamicTempMax: 1.25,
+  xtcProbability: 0.5,
+  dryMultiplier: 0.8,
+};
+const ROLEPLAY_SAMPLING = {
+  ...REFERENCE_ADVANCED_SAMPLING,
+  enableAdvancedSampling: true,
+  adaptivePEnabled: true,
+  topNSigmaEnabled: true,
+  temperature: 1,
+  topP: 1,
+  frequencyPenalty: 0,
+  presencePenalty: 0,
+};
 const INITIAL_PRESETS: Record<string, Partial<LocalLlmSettings>> = {
-  'Default': { ...DEFAULT_LLM_SETTINGS },
+  'Default': { ...ORIGINAL_PRESET_DEFAULTS },
   'Roleplay Classic': {
-    ...DEFAULT_LLM_SETTINGS,
+    ...ORIGINAL_PRESET_DEFAULTS,
     contextSize: 16384,
     maxTokens: 4096,
     temperature: 0.85,
@@ -407,7 +467,7 @@ const INITIAL_PRESETS: Record<string, Partial<LocalLlmSettings>> = {
     dryAllowedLength: 2
   },
   'Creative Storyteller': {
-    ...DEFAULT_LLM_SETTINGS,
+    ...ORIGINAL_PRESET_DEFAULTS,
     contextSize: 32768,
     maxTokens: 4096,
     temperature: 1.05,
@@ -421,8 +481,59 @@ const INITIAL_PRESETS: Record<string, Partial<LocalLlmSettings>> = {
     dryMultiplier: 0.7,
     dryBase: 1.75,
     dryAllowedLength: 2
-  }
+  },
+  'Roleplay Natural': {
+    ...ROLEPLAY_SAMPLING,
+    adaptivePEnabled: false,
+    topNSigmaEnabled: false,
+    minPEnabled: true,
+    minP: 0.05,
+  },
+  'Roleplay Balanced': {
+    ...ROLEPLAY_SAMPLING,
+    temperature: 0.9,
+    topKEnabled: true,
+    topK: 64,
+    adaptiveTarget: 0.55,
+    topNSigma: 3,
+    minP: 0.05,
+  },
+  'Roleplay Creative': {
+    ...ROLEPLAY_SAMPLING,
+    adaptiveTarget: 0.5,
+    topNSigma: 3.5,
+    minP: 0.03,
+  },
+  'Roleplay Restrained': {
+    ...ROLEPLAY_SAMPLING,
+    temperature: 0.85,
+    topKEnabled: true,
+    topK: 20,
+    adaptiveTarget: 0.65,
+    topNSigma: 2.5,
+    minP: 0.03,
+  },
 };
+function refreshStockSampling(presets: Record<string, Partial<LocalLlmSettings>>) {
+  for (const [name, minP, adaptiveTarget] of [
+    ['Roleplay Balanced', 0.02, 0.55],
+    ['Roleplay Balanced', 0.05, 0.55],
+    ['Roleplay Restrained', 0.03, 0.65],
+    ['Roleplay Creative', 0.01, 0.45],
+  ] as const) {
+    const saved = presets[name];
+    if (!saved || saved.minP !== minP || saved.adaptiveTarget !== adaptiveTarget) continue;
+    const previous: Partial<LocalLlmSettings> = {
+      ...ROLEPLAY_SAMPLING,
+      topNSigma: INITIAL_PRESETS[name].topNSigma,
+      minP,
+      adaptiveTarget,
+    };
+    if (Object.entries(saved).every(([key, value]) => Object.hasOwn(previous, key) && previous[key as keyof LocalLlmSettings] === value)) {
+      presets[name] = { ...INITIAL_PRESETS[name] };
+    }
+  }
+}
 export function cleanGpuName(raw: string): string {
   return (raw || '')
     .replace(/^ANGLE\s*\(/, '')
@@ -735,10 +846,12 @@ class SettingsStore {
       const rawPresets = localStorage.getItem(STORAGE_KEY_PRESETS);
       if (rawPresets) {
         this.presets = { ...INITIAL_PRESETS, ...JSON.parse(rawPresets) };
+        refreshStockSampling(this.presets);
       }
       const rawLlm = localStorage.getItem(STORAGE_KEY_LLM);
       if (rawLlm) {
-        this.localLlm = { ...DEFAULT_LLM_SETTINGS, ...JSON.parse(rawLlm) };
+        const saved = JSON.parse(rawLlm) ?? {};
+        this.localLlm = { ...DEFAULT_LLM_SETTINGS, ...inferSamplerSwitches(saved), ...saved };
         this.localLlm.cudaVariant = normalizeCudaVariant(this.localLlm.cudaVariant);
       }
     } catch (e) {
@@ -790,8 +903,6 @@ actionPermissions: {
             parsed.searxng_public === undefined
               ? DEFAULT_TOOL_CALLING_SETTINGS.searxng_public
               : parsed.searxng_public !== false,
-          companion_require_approval:
-            parsed.companion_require_approval !== false,
         };
       }
     } catch (e) {
@@ -940,7 +1051,10 @@ actionPermissions: {
     }
     this.saveSoon();
   }
+  private readonly syncId = crypto.randomUUID();
+  private revision = 0;
   saveSoon(): void {
+    this.revision++;
     if (typeof window !== 'undefined' && typeof setTimeout !== 'undefined') {
       if (this.diskTimer) clearTimeout(this.diskTimer);
       this.diskTimer = setTimeout(() => {
@@ -974,7 +1088,9 @@ actionPermissions: {
   async initFromDisk() {
     if (!isTauri()) return;
     try {
+      const revision = this.revision;
       const diskSettings = await getSettings();
+      if (revision !== this.revision) return;
       if (diskSettings) {
         if (diskSettings.main_settings) {
           const ms: any = diskSettings.main_settings;
@@ -989,8 +1105,14 @@ actionPermissions: {
           applyModulesFromDisk(this.modules as any, ms);
           applyApiProvidersExtFromDisk(this.apiProviders as any, ms);
           applySystemExtFromDisk(this.system as any, ms);
+          if (isTauri()) void invokeSafe('voice_configure', {options:this.system.voiceConfig}, null);
           applyToolsFromDisk(this.tools as any, ms);
-          applyLlmPresetsFromDisk(this.presets as any, ms);
+          const diskPresets: Record<string, Partial<LocalLlmSettings>> = {};
+          applyLlmPresetsFromDisk(diskPresets, ms);
+          refreshStockSampling(diskPresets);
+          for (const [name, preset] of Object.entries(diskPresets)) {
+            this.presets[name] = { ...this.presets[name], ...preset };
+          }
           const before = this.hasDiskUiState;
           const { applied } = applyUiStateFromDisk(this.uiState as UiStateShape, ms);
           this.hasDiskUiState = before || applied > 0;
@@ -1005,7 +1127,8 @@ actionPermissions: {
             apiUrl: ms.image_api_url !== undefined ? String(ms.image_api_url) : undefined,
             automatic1111ApiUrl: ms.image_a1111_api_url !== undefined ? String(ms.image_a1111_api_url) : undefined,
             comfyUiApiUrl: ms.image_comfyui_api_url !== undefined ? String(ms.image_comfyui_api_url) : undefined,
-            autoGenerateAfterReply: ms.image_auto_generate_after_reply !== undefined
+            reviewPrompt: ms.image_review_prompt ?? this.imageGen.reviewPrompt,
+          autoGenerateAfterReply: ms.image_auto_generate_after_reply !== undefined
               ? Boolean(ms.image_auto_generate_after_reply)
               : undefined,
             checkpoint: ms.image_checkpoint !== undefined ? String(ms.image_checkpoint) : undefined,
@@ -1056,6 +1179,7 @@ actionPermissions: {
         }
       }
       const diskApi = await getApiKeys();
+      if (revision !== this.revision) return;
       if (diskApi) {
         for (const [key, val] of Object.entries(diskApi)) {
           if (typeof val === 'string') {
@@ -1075,12 +1199,15 @@ actionPermissions: {
     this.crossWindowBound = true;
     void import('@tauri-apps/api/event')
       .then(({ listen }) =>
-        listen('sow_settings_changed', () => {
+        listen<{source?:string}>('sow_settings_changed', ({payload}) => {
+          if (payload?.source === this.syncId) return;
           if (this.crossWindowTimer) clearTimeout(this.crossWindowTimer);
           this.crossWindowTimer = setTimeout(() => {
             this.crossWindowTimer = null;
             void (async () => {
-              await this.initFromDisk();
+              await this.diskQueue;
+                if(this.diskTimer) return;
+                await this.initFromDisk();
               await this.syncWebServerStatus();
             })();
           }, 250);
@@ -1093,7 +1220,7 @@ actionPermissions: {
     if (!isTauri()) return;
     try {
       const { emit } = await import('@tauri-apps/api/event');
-      await emit('sow_settings_changed', { at: Date.now() });
+      await emit('sow_settings_changed', { source:this.syncId, at: Date.now() });
     } catch {}
   }
 
@@ -1120,7 +1247,8 @@ actionPermissions: {
               : this.imageGen.automatic1111ApiUrl,
             image_a1111_api_url: this.imageGen.automatic1111ApiUrl,
             image_comfyui_api_url: this.imageGen.comfyUiApiUrl,
-            image_auto_generate_after_reply: this.imageGen.autoGenerateAfterReply,
+            image_review_prompt:this.imageGen.reviewPrompt,
+          image_auto_generate_after_reply: this.imageGen.autoGenerateAfterReply,
             image_checkpoint: this.imageGen.checkpoint,
             comfyui_custom_workflow_path: this.imageGen.workflowPath,
             image_api_key: this.imageGen.apiKey,
@@ -1455,6 +1583,21 @@ actionPermissions: {
 
 
 
+  setSamplerEnabled(key: 'minPEnabled' | 'adaptivePEnabled' | 'topNSigmaEnabled' | 'dynamicTempEnabled' | 'xtcEnabled' | 'dryEnabled' | 'repeatEnabled' | 'topKEnabled', enabled: boolean) {
+    const llm = this.localLlm;
+    llm[key] = enabled;
+    if (enabled) {
+      if (key === 'minPEnabled' && !llm.minP) llm.minP = 0.05;
+      if (key === 'xtcEnabled' && !llm.xtcProbability) llm.xtcProbability = 0.1;
+      if (key === 'dryEnabled' && !llm.dryMultiplier) llm.dryMultiplier = 0.8;
+      if (key === 'dynamicTempEnabled' && !(llm.dynamicTempMin > 0 && llm.dynamicTempMax > llm.dynamicTempMin)) {
+        llm.dynamicTempMin = 0.75;
+        llm.dynamicTempMax = 1.25;
+      }
+    }
+    this.saveLocalLlm();
+  }
+
   resetAdvancedSampling() {
     Object.assign(this.localLlm, { ...REFERENCE_ADVANCED_SAMPLING });
     this.saveLocalLlm();
@@ -1659,6 +1802,8 @@ actionPermissions: {
     if (this.presets[presetName]) {
       this.localLlm = {
         ...this.localLlm,
+        ...OPTIONAL_SAMPLER_DEFAULTS,
+        ...inferSamplerSwitches(this.presets[presetName]),
         ...this.presets[presetName],
         activePreset: presetName
       };

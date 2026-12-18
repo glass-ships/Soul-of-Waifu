@@ -13,6 +13,7 @@ import {
   hasEnabledExternalTools,
 } from '../tools/registry';
 import {
+  stripReasoningBlocks,
   splitThinkStream,
   flushThinkStream,
   extractDeltaReasoning,
@@ -97,6 +98,7 @@ export function resolveChatProvider(
     ?? 'Local LLM';
 }
 export interface StreamCallbacks {
+  onUsage?: (usage: { output: number; speed: number; server: boolean }) => void;
   onText: (delta: string, full: string) => void;
   onThought?: (delta: string, full: string) => void;
   signal?: AbortSignal;
@@ -145,6 +147,8 @@ export interface ChatRequestOpts {
   stop?: string[];
   reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
   disableTools?: boolean;
+  enabledTools?: string[];
+  allowToolImages?: () => boolean;
   approveTool?: (call: { id: string; name: string; args: unknown }) => Promise<boolean>;
   onToolCall?: (call: { id: string; name: string; args: unknown }) => void;
   onToolResult?: (rec: ToolExecutionRecord) => void;
@@ -170,24 +174,17 @@ export interface ResolvedProvider {
   extraBody?: Record<string, unknown>;
   kind: 'openai-sse' | 'anthropic-sse';
 }
-export interface ProviderSettingsSnapshot {
+export interface ProviderSettingsSnapshot extends LocalAdvancedSampling {
   activeProvider: string;
   apiKeys: Record<string, string>;
   baseUrls: Record<string, string>;
   models: Record<string, string>;
+  useEndpointSamplers?: boolean;
   localEndpoint: string;
   temperature: number; topP: number; maxTokens: number;
   frequencyPenalty: number; presencePenalty: number;
   stopStrings: string;
-  reasoningEffort?: 'none' | 'low' | 'medium' | 'high' | 'xhigh';
-  enableAdvancedSampling?: boolean;
-  minP?: number;
-  dynamicTempMin?: number; dynamicTempMax?: number;
-  xtcProbability?: number; xtcThreshold?: number;
-  dryMultiplier?: number; dryBase?: number; dryAllowedLength?: number;
-  enableReasoningMode?: boolean;
   sessionIdHack?: string;
-  contextSize?: number;
 }
 export const REASONING_EFFORT_TO_BUDGET: Record<string, number> = {
   low: 1000,
@@ -197,6 +194,21 @@ export const REASONING_EFFORT_TO_BUDGET: Record<string, number> = {
 };
 export interface LocalAdvancedSampling {
   enableAdvancedSampling?: boolean;
+  adaptivePEnabled?: boolean;
+  adaptiveTarget?: number;
+  adaptiveDecay?: number;
+  topNSigmaEnabled?: boolean;
+  topNSigma?: number;
+  minPEnabled?: boolean;
+  dynamicTempEnabled?: boolean;
+  xtcEnabled?: boolean;
+  topKEnabled?: boolean;
+  topK?: number;
+  repeatEnabled?: boolean;
+  repeatPenalty?: number;
+  repeatLastN?: number;
+  dryPenaltyLastN?: number;
+  dryEnabled?: boolean;
   minP?: number;
   dynamicTempMin?: number; dynamicTempMax?: number;
   xtcProbability?: number; xtcThreshold?: number;
@@ -211,6 +223,11 @@ export function resolveDryPenaltyLastN(contextSize: unknown): number | undefined
   if (!Number.isFinite(n) || n <= 0) return undefined;
   return Math.min(n, DRY_PENALTY_LAST_N_MAX);
 }
+function boundedSamplingValue(value: number | undefined, min: number, max: number, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.max(min, Math.min(max, value))
+    : fallback;
+}
 export function buildLocalExtraBody(
   s: LocalAdvancedSampling,
   maxTokens: number,
@@ -219,22 +236,43 @@ export function buildLocalExtraBody(
     sse_ping_interval: 10,
   };
   if (s.enableAdvancedSampling) {
-    if (s.minP !== undefined) extra.min_p = s.minP;
-    if (s.xtcProbability !== undefined) extra.xtc_probability = s.xtcProbability;
-    if (s.xtcThreshold !== undefined) extra.xtc_threshold = s.xtcThreshold;
-    if (s.dryMultiplier !== undefined) {
+    const windowSize = resolveDryPenaltyLastN(s.contextSize);
+    if (s.topKEnabled) extra.top_k = Math.floor(boundedSamplingValue(s.topK, 0, 512, 64));
+    if (s.repeatEnabled) {
+      extra.repeat_penalty = boundedSamplingValue(s.repeatPenalty, 1, 2, 1.05);
+      extra.repeat_last_n = Math.floor(boundedSamplingValue(s.repeatLastN, 1, Math.min(windowSize ?? 32768, 32768), 256));
+    }
+    if (s.adaptivePEnabled) {
+      extra.adaptive_target = boundedSamplingValue(s.adaptiveTarget, 0, 1, 0.55);
+      extra.adaptive_decay = boundedSamplingValue(s.adaptiveDecay, 0, 0.99, 0.9);
+      extra.samplers = [
+        'penalties', 'dry', 'top_n_sigma', 'top_k', 'typ_p', 'top_p',
+        'min_p', 'xtc', 'temperature', 'adaptive_p',
+      ];
+    }
+    if (s.topNSigmaEnabled) {
+      extra.top_n_sigma = boundedSamplingValue(s.topNSigma, 0.1, 10, 2.5);
+    }
+    if (s.minPEnabled === false) extra.min_p = 0;
+    else if (s.minP !== undefined) extra.min_p = s.minP;
+    if (s.xtcEnabled === false) extra.xtc_probability = 0;
+    else if (s.xtcProbability !== undefined) extra.xtc_probability = s.xtcProbability;
+    if (s.xtcEnabled !== false && s.xtcThreshold !== undefined) extra.xtc_threshold = s.xtcThreshold;
+    if (s.dryEnabled === false) extra.dry_multiplier = 0;
+    else if (s.dryMultiplier !== undefined) {
       extra.dry_multiplier = s.dryMultiplier;
       if (s.dryMultiplier > 0) {
         if (s.dryBase !== undefined) extra.dry_base = s.dryBase;
         if (s.dryAllowedLength !== undefined) extra.dry_allowed_length = s.dryAllowedLength;
-        const dryLastN = resolveDryPenaltyLastN(s.contextSize);
+        const requested = resolveDryPenaltyLastN(s.dryPenaltyLastN);
+        const dryLastN = requested ? Math.min(requested, windowSize ?? 32768, 32768) : windowSize;
         if (dryLastN !== undefined) extra.dry_penalty_last_n = dryLastN;
         extra.dry_sequence_breakers = ['\n', ':', '"', '*'];
       }
     }
     const lo = s.dynamicTempMin ?? 0;
     const hi = s.dynamicTempMax ?? 0;
-    if (lo && hi && hi > lo) {
+    if (s.dynamicTempEnabled !== false && lo && hi && hi > lo) {
       const range = (hi - lo) / 2;
       if (range > 0) {
         extra.dynatemp_range = range;
@@ -243,16 +281,14 @@ export function buildLocalExtraBody(
     }
   }
   let max = maxTokens;
-  if (s.enableReasoningMode === false) {
+  if (s.enableReasoningMode === false || !s.reasoningEffort || s.reasoningEffort === 'none') {
     extra.chat_template_kwargs = { enable_thinking: false };
   } else {
-    const effort = s.reasoningEffort || 'none';
-    const kwargs: Record<string, unknown> = { enable_thinking: true };
-    if (effort !== 'none') kwargs.reasoning_effort = effort;
-    extra.chat_template_kwargs = kwargs;
+    const effort = s.reasoningEffort;
+    extra.chat_template_kwargs = { enable_thinking: true, reasoning_effort: effort };
     extra.reasoning_format = 'auto';
     const budget = REASONING_EFFORT_TO_BUDGET[effort];
-    if (effort !== 'none' && budget) {
+    if (budget) {
       max = Math.max(max, budget + 1024);
     }
   }
@@ -338,7 +374,7 @@ export function resolveActiveProvider(s: ProviderSettingsSnapshot): ResolvedProv
     const key = pickKey(s.apiKeys, ['OpenRouter', 'openrouter', 'OPENROUTER_API_TOKEN']);
     if (!key) throw new Error('NEEDS_KEY:OpenRouter');
     const extra: Record<string, unknown> = { ...base };
-    if (s.enableAdvancedSampling && s.minP !== undefined) {
+    if (s.enableAdvancedSampling && s.minPEnabled !== false && s.minP !== undefined) {
       extra.min_p = s.minP;
     }
     const effort = s.reasoningEffort || 'none';
@@ -647,6 +683,20 @@ function safeEnabledToolIds(): string[] {
 
 
 
+function completionParts(content: unknown): { text: string; thought: string } {
+  if (typeof content === 'string') return { text: content, thought: '' };
+  let text = '', thought = '';
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (typeof part === 'string') text += part;
+      else if (/^(?:thinking|thought|reasoning|reasoning_text)$/.test(part?.type)) {
+        thought += part.thinking ?? part.reasoning ?? part.text ?? '';
+      } else if (typeof part?.text === 'string') text += part.text;
+    }
+  }
+  return { text, thought };
+}
+
 function parseOneShotChatCompletion(raw: unknown): {
   text: string;
   thought: string;
@@ -667,19 +717,50 @@ function parseOneShotChatCompletion(raw: unknown): {
   const choice = parsed?.choices?.[0];
   if (!choice || typeof choice !== 'object') return null;
   const msg = choice.message && typeof choice.message === 'object' ? choice.message : {};
-  let text = '';
-  const content = msg.content ?? (choice as any).text ?? '';
-  if (typeof content === 'string') {
-    text = content;
-  } else if (Array.isArray(content)) {
-    text = content
-      .map((p) => (typeof p?.text === 'string' ? p.text : typeof p === 'string' ? p : ''))
-      .join('');
+  const parts = completionParts(msg.content ?? choice.text);
+  let structured = false;
+  if (/^\s*[{[]/.test(parts.text)) {
+    try {
+      JSON.parse(parts.text);
+      structured = true;
+    } catch {}
   }
-  const thought = extractDeltaReasoning(msg) || extractDeltaReasoning((choice as any).delta ?? {});
+  const { clean: text, thought: inline } = structured
+    ? { clean: parts.text, thought: '' }
+    : stripReasoningBlocks(parts.text);
+  const thought = [extractDeltaReasoning(msg) || extractDeltaReasoning(choice.delta) || parts.thought, inline]
+    .filter(Boolean).join('\n');
   const toolCalls = extractToolCallsFromMessage(msg);
   if (!text.trim() && !thought.trim() && toolCalls.length === 0) return null;
   return { text: text.trim(), thought: thought.trim(), toolCalls };
+}
+
+async function verifyLocalVision(endpoint: string, signal?: AbortSignal) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  let vision: unknown;
+  try {
+    const response = await providerFetch(endpoint.replace(/\/v1\/chat\/completions$/, '/props'), {
+      method: 'GET',
+      signal: signal ? combineFetchSignals(signal, controller.signal) : controller.signal,
+    });
+    if (response.ok) vision = (await response.json())?.modalities?.vision;
+  } catch {
+    if (signal?.aborted) throw new Error('ABORTED');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (signal?.aborted) throw new Error('ABORTED');
+  if (vision === false) throw new Error('VISION_UNAVAILABLE');
+}
+
+function requestSampling(payload: Record<string, unknown>, provider: string, useEndpoint?: boolean) {
+  if (!useEndpoint || (provider !== 'Local LLM' && provider !== 'Open AI')) return payload;
+  const body = { ...payload };
+  for (const key of Object.keys(body)) {
+    if (/^(?:temperature|top_p|top_k|min_p|typ_p|frequency_penalty|presence_penalty|repeat_penalty|repeat_last_n|samplers|top_n_sigma|dynatemp_.*|dry_.*|xtc_.*|adaptive_.*)$/.test(key)) delete body[key];
+  }
+  return body;
 }
 
 export async function fetchOpenAiSse(
@@ -687,6 +768,9 @@ export async function fetchOpenAiSse(
   cb: StreamCallbacks,
   timeouts?: { ttfbMs?: number; idleMs?: number; method?: string },
 ): Promise<{ text: string; thought: string; toolCalls?: CollectedToolCall[] }> {
+  if (timeouts?.method === 'Local LLM' && Array.isArray(payload.messages) && payload.messages.some(hasImagePart)) {
+    await verifyLocalVision(endpoint, cb.signal);
+  }
   const dflt = sseTimeoutsFor(typeof timeouts?.method === 'string' ? timeouts.method : '');
   const ttfbMs = timeouts?.ttfbMs ?? dflt.ttfbMs;
   const idleMs = timeouts?.idleMs ?? dflt.idleMs;
@@ -694,6 +778,8 @@ export async function fetchOpenAiSse(
   let ttfbExpired = false;
   let idleExpired = false;
   let userAborted = false;
+
+  let localTimings: unknown;
   let firstToken = false;
   let activeTimer: ReturnType<typeof setTimeout> | null = null;
   const clearTimer = () => {
@@ -716,6 +802,7 @@ export async function fetchOpenAiSse(
   const onActivity = () => armForPhase();
   armForPhase();
   const provider = typeof timeouts?.method === 'string' ? timeouts.method : 'Local LLM';
+  const meter = genSpeedStore.measure(provider);
   const onAbort = () => { userAborted = true; try { ctrl.abort(); } catch {} };
   cb.signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -725,13 +812,14 @@ export async function fetchOpenAiSse(
   try {
     let response: Response | null = null;
     let lastNetErr: unknown = null;
+    let includeUsage = ['Open AI', 'DeepSeek', 'OpenRouter'].includes(provider) && !payload.stream_options;
     for (let attempt = 1; ; attempt++) {
       lastNetErr = null;
       try {
         response = await providerFetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...headers },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(includeUsage ? { ...payload, stream_options: { include_usage: true } } : payload),
           signal: cb.signal ? combineFetchSignals(cb.signal, ctrl.signal) : ctrl.signal,
         });
       } catch (err) {
@@ -740,6 +828,11 @@ export async function fetchOpenAiSse(
         response = null;
       }
       const status = response?.status ?? 0;
+      if (includeUsage && response && (status === 400 || status === 422) &&
+          /stream_options|include_usage/i.test(await response.clone().text())) {
+        includeUsage = false;
+        continue;
+      }
       const retryable = response === null || status === 429 || (status >= 500 && status <= 599);
       if (!retryable || attempt > 1 || userAborted || cb.signal?.aborted) break;
       if (response === null) continue;
@@ -767,7 +860,6 @@ export async function fetchOpenAiSse(
       throw new Error(`HTTP_${response.status}${hint}`);
     }
     const state = { thought: '', speech: '' };
-    let fullText = '';
     let inThink = false;
     const toolCollector = createToolCallCollector();
     const handleData = (data: string): boolean => {
@@ -775,6 +867,8 @@ export async function fetchOpenAiSse(
       let reason = '';
       try {
         const parsed = JSON.parse(data);
+        meter.usage(parsed.usage);
+        if (provider === 'Local LLM' && parsed.timings?.predicted_per_second) localTimings = parsed.timings;
         const errObj = (parsed as any)?.error;
         if (errObj) {
           const msg = typeof errObj === 'string' ? errObj : (errObj.message || JSON.stringify(errObj)).slice(0, 300);
@@ -809,13 +903,14 @@ export async function fetchOpenAiSse(
           appLogger.warn('chat-client', `Unhandled finish_reason: ${finish}`);
         }
         const delta = parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message ?? {};
-        token = delta.content ?? parsed.choices?.[0]?.text ?? '';
+        const parts = completionParts(delta.content ?? parsed.choices?.[0]?.text);
+        token = parts.text;
         if (delta.tool_calls !== undefined) {
           toolCollector.feed(delta.tool_calls);
         } else if (delta.function_call !== undefined) {
           toolCollector.feed([{ index: 0, id: 'call_0', type: 'function', function: delta.function_call }]);
         }
-        reason = extractDeltaReasoning(delta);
+        reason = extractDeltaReasoning(delta) || parts.thought;
       } catch (e: any) {
         if (e && typeof e.message === 'string' && /^(LLAMA_)/.test(e.message)) throw e;
         return false;
@@ -826,16 +921,15 @@ export async function fetchOpenAiSse(
 
         armForPhase();
       }
-      if (token || reason) { genSpeedStore.begin(provider); genSpeedStore.add(token + reason); }
+      meter.add(token + reason);
       if (reason) {
         state.thought += reason;
         cb.onThought?.(reason, state.thought);
       }
       if (token) {
-        fullText += token;
         inThink = splitThink(token, inThink, cb, state);
       }
-      streamText = state.speech || fullText;
+      streamText = state.speech;
       streamThought = state.thought;
       return false;
     };
@@ -849,12 +943,13 @@ export async function fetchOpenAiSse(
       clearTimer();
       const oneShot = parseOneShotChatCompletion(raw);
       if (oneShot) {
+        const meta = JSON.parse(raw);
+        meter.usage(meta.usage);
+        if (provider === 'Local LLM' && meta.timings?.predicted_per_second) localTimings = meta.timings;
         if (!firstToken) firstToken = true;
-        if (oneShot.text || oneShot.thought) {
-          genSpeedStore.begin(provider);
-          genSpeedStore.add(oneShot.text + oneShot.thought);
-        }
-        fullText = oneShot.text;
+        meter.add(oneShot.text + oneShot.thought);
+        if (oneShot.thought) cb.onThought?.(oneShot.thought, oneShot.thought);
+        if (oneShot.text) cb.onText(oneShot.text, oneShot.text);
         state.thought = oneShot.thought;
         state.speech = oneShot.text;
         streamText = oneShot.text;
@@ -882,10 +977,12 @@ export async function fetchOpenAiSse(
       await readSseLines(response, handleData, cb.signal, onActivity);
       clearTimer();
     }
+    const usage = meter.finish(localTimings);
+    if (usage) cb.onUsage?.(usage);
     flushThinkStream(inThink, cb, state);
     let toolCalls = toolCollector.finish();
     if (toolCalls.length === 0) {
-      const rawCombined = state.speech || fullText;
+      const rawCombined = state.speech;
       const textCalls = parseToolCalls(rawCombined);
       if (textCalls.length > 0) {
         toolCalls = textCalls.map((c, i) => ({
@@ -898,7 +995,7 @@ export async function fetchOpenAiSse(
       }
     }
     return {
-      text: state.speech || fullText,
+      text: state.speech,
       thought: state.thought,
       ...(toolCalls.length ? { toolCalls } : {}),
     };
@@ -952,19 +1049,19 @@ export function visionPolicy(method: string | undefined | null, model: string | 
 }
 
 
-const visionRejected = new Set<string>();
+const visionRejected = new Map<string, number>();
 
 const visionKey = (method: string | undefined, model: string | undefined): string =>
   `${(method || '').toLowerCase()} ${(model || '').toLowerCase()}`;
 
 
 export function isVisionRejected(method: string | undefined, model: string | undefined): boolean {
-  return visionRejected.has(visionKey(method, model));
+  return (visionRejected.get(visionKey(method, model)) ?? 0) > Date.now();
 }
 
 
 export function markVisionRejected(method: string | undefined, model: string | undefined): void {
-  visionRejected.add(visionKey(method, model));
+  if (method !== 'Local LLM' && method !== 'Player2') visionRejected.set(visionKey(method, model), Date.now() + 60_000);
 }
 
 
@@ -975,8 +1072,8 @@ export function resetVisionCapability(): void {
 
 export function looksLikeVisionRejection(err: unknown): boolean {
   const text = String((err as { message?: unknown })?.message ?? err ?? '');
-  if (!/HTTP_4\d\d|LLAMA_|ABORTED/i.test(text)) return false;
-  return /image|vision|multimodal|multi-modal|mmproj|content[-_ ]?(type|part)|unsupported/i.test(text);
+  if (looksLikeContextOverflow(err) || /ABORTED|HTTP_(401|403|429)/i.test(text)) return false;
+  return /mmproj|multimodal projector|image[_ -]?url|(?:images?|vision|multimodal|multi-modal).{0,80}(?:unsupported|not supported|not allowed|not enabled|not available|not loaded|invalid)|(?:does not support|doesn't support|cannot process|unsupported|invalid|only supports text).{0,80}(?:images?|vision|multimodal|multi-modal)|VISION_UNAVAILABLE/i.test(text);
 }
 
 export function looksLikeContextOverflow(err: unknown): boolean {
@@ -1186,6 +1283,7 @@ export async function fetchAnthropicSse(
   cb.signal?.addEventListener('abort', onAbort, { once: true });
   const toolSlots: Array<{ id: string; name: string; args: string }> = [];
   const provider = typeof timeouts?.method === 'string' ? timeouts.method : 'Anthropic';
+  const meter = genSpeedStore.measure(provider);
   try {
     const response = await providerFetch(endpoint, {
       method: 'POST',
@@ -1197,7 +1295,7 @@ export async function fetchAnthropicSse(
       let detail = '';
       try { detail = await response.text(); } catch {}
       appLogger.warn('chat-client', `Anthropic error: ${response.status} ${detail.slice(0, 300)}`);
-      throw new Error(`HTTP_${response.status}`);
+      throw new Error(`HTTP_${response.status}${looksLikeVisionRejection(detail) ? ' VISION_UNAVAILABLE' : ''}`);
     }
     const state = { thought: '', speech: '' };
     let inThink = false;
@@ -1205,6 +1303,8 @@ export async function fetchAnthropicSse(
     await readSseLines(response, (data) => {
       let evt: any;
       try { evt = JSON.parse(data); } catch { return false; }
+      if (evt.type === 'message_start') meter.usage(evt.message?.usage);
+      if (evt.type === 'message_delta') meter.usage(evt.usage);
       if (evt.type === 'content_block_start' && evt.content_block?.type === 'tool_use') {
         const idx = typeof evt.index === 'number' ? evt.index : toolSlots.length;
         while (toolSlots.length <= idx) toolSlots.push({ id: '', name: '', args: '' });
@@ -1217,6 +1317,7 @@ export async function fetchAnthropicSse(
         const idx = typeof evt.index === 'number' ? evt.index : 0;
         while (toolSlots.length <= idx) toolSlots.push({ id: '', name: '', args: '' });
         if (typeof evt.delta.partial_json === 'string') {
+          meter.add('');
           toolSlots[idx].args += evt.delta.partial_json;
         }
         return false;
@@ -1224,8 +1325,7 @@ export async function fetchAnthropicSse(
       if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta' && evt.delta.text) {
         if (!firstToken) { firstToken = true; }
         poke();
-        genSpeedStore.begin(provider);
-        genSpeedStore.add(evt.delta.text);
+        meter.add(evt.delta.text);
         inThink = splitThink(evt.delta.text, inThink, cb, state);
       } else if (
         evt.type === 'content_block_delta' &&
@@ -1235,7 +1335,7 @@ export async function fetchAnthropicSse(
       ) {
         if (!firstToken) { firstToken = true; }
         poke();
-        genSpeedStore.add(evt.delta.thinking);
+        meter.add(evt.delta.thinking);
         state.thought += evt.delta.thinking;
         cb.onThought?.(evt.delta.thinking, state.thought);
       } else if (evt.type === 'message_stop') {
@@ -1247,6 +1347,8 @@ export async function fetchAnthropicSse(
     }, cb.signal);
     clearTimeout(timer);
     flushThinkStream(inThink, cb, state);
+    const usage = meter.finish();
+    if (usage) cb.onUsage?.(usage);
     let toolCalls = toolSlots
       .filter((s) => s.name)
       .map((s, i) => ({
@@ -1325,6 +1427,7 @@ async function sendViaActiveProviderOnce(
   const resolved = resolveActiveProvider(snapshot);
 
 
+  if (messages.some(hasImagePart) && visionPolicy(resolved.method, resolved.model) === 'skip') throw new Error('VISION_UNAVAILABLE');
   const providerMaxTokens =
     opts?.maxTokens !== undefined
       ? opts.maxTokens
@@ -1354,7 +1457,7 @@ async function sendViaActiveProviderOnce(
     ...(resolved.extraBody || {}),
     ...(opts?.temperature !== undefined ? { temperature: opts.temperature } : {}),
     ...(opts?.topP !== undefined ? { top_p: opts.topP } : {}),
-    max_tokens: maxTokens,
+    [resolved.extraBody?.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens']: maxTokens,
     ...(opts?.frequencyPenalty !== undefined ? { frequency_penalty: opts.frequencyPenalty } : {}),
     ...(opts?.presencePenalty !== undefined ? { presence_penalty: opts.presencePenalty } : {}),
     ...(opts?.stop ? { stop: opts.stop } : {}),
@@ -1378,7 +1481,7 @@ async function sendViaActiveProviderOnce(
     resolved.headers = { ...resolved.headers, 'x-session-id': String(cb.sessionId).slice(0, 256) };
     payload.session_id = String(cb.sessionId).slice(0, 256);
   }
-  const { text, thought, toolCalls } = await fetchOpenAiSse(resolved.endpoint, resolved.headers, payload, cb, {
+  const { text, thought, toolCalls } = await fetchOpenAiSse(resolved.endpoint, resolved.headers, requestSampling(payload, resolved.method, snapshot.useEndpointSamplers), cb, {
     method: resolved.method,
   });
   return { text, thought, fallback: false, ...(toolCalls?.length ? { toolCalls } : {}) };
@@ -1386,6 +1489,8 @@ async function sendViaActiveProviderOnce(
 
 
 export interface SummaryCallOpts {
+  frequencyPenalty?: number;
+  presencePenalty?: number;
   maxTokens?: number;
   temperature?: number;
   topP?: number;
@@ -1456,10 +1561,10 @@ export async function sendSummaryDetailed(
     const temperature = opts?.temperature ?? 0.5;
     const topP = opts?.topP ?? (typeof base.top_p === 'number' ? base.top_p : 0.9);
     const stop: string[] | undefined = opts?.stop ?? (Array.isArray(base.stop) ? (base.stop as string[]) : undefined);
-    const frequencyPenalty =
-      typeof base.frequency_penalty === 'number' ? base.frequency_penalty : undefined;
-    const presencePenalty =
-      typeof base.presence_penalty === 'number' ? base.presence_penalty : undefined;
+    const frequencyPenalty = opts?.frequencyPenalty ??
+      (typeof base.frequency_penalty === 'number' ? base.frequency_penalty : undefined);
+    const presencePenalty = opts?.presencePenalty ??
+      (typeof base.presence_penalty === 'number' ? base.presence_penalty : undefined);
 
     if (resolved.kind === 'anthropic-sse') {
       const payload = toAnthropicPayload(messages, resolved.model, {
@@ -1472,7 +1577,7 @@ export async function sendSummaryDetailed(
 
       let formatSent = false;
       if (opts?.jsonSchema) {
-        Object.assign(payload, buildAnthropicBrainOutputConfig());
+        Object.assign(payload, buildAnthropicBrainOutputConfig(opts.jsonSchema.schema));
         formatSent = true;
       }
       const postAnthropic = (body: Record<string, unknown>): Promise<Response> =>
@@ -1557,15 +1662,17 @@ export async function sendSummaryDetailed(
     if (opts?.jsonSchema || opts?.jsonObject) {
 
 
-      const mapped = getBrainResponseFormat(resolved.method) ?? { type: 'json_object' as const };
-      (payload as any).response_format = mapped;
+      const mapped = getBrainResponseFormat(resolved.method);
+      payload.response_format = opts.jsonSchema && mapped?.type === 'json_schema'
+        ? { type: 'json_schema', json_schema: opts.jsonSchema }
+        : { type: 'json_object' };
       formatSent = true;
     }
     const postOnce = async (mt: number): Promise<Response> =>
       providerFetch(resolved.endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...resolved.headers },
-        body: JSON.stringify({ ...payload, max_tokens: mt }),
+        body: JSON.stringify(requestSampling({ ...payload, max_tokens: mt }, resolved.method, snapshot.useEndpointSamplers)),
         signal: signal ?? AbortSignal.timeout(defaultTimeout),
       });
     const failNotOk = async (resp: Response, body: string): Promise<SummaryCallResult> => {
@@ -1706,6 +1813,7 @@ export interface ToolLoopOptions {
   maxIterations?: number;
 
   enabledTools?: string[];
+  allowToolImages?: () => boolean;
 
   execute?: (id: string, args: Record<string, unknown>, opts?: { approved?: boolean }) => Promise<unknown>;
 
@@ -1786,8 +1894,7 @@ export async function runToolLoop(
   let iterations = 0;
   let roundText = '';
   let roundEmitted = false;
-  let pendingImage: string | null = null;
-  let pendingBlindNotice = false;
+  const pendingImages: string[] = [];
   let billedCalls = 0;
   let longLoopStopped = false;
 
@@ -1814,33 +1921,20 @@ export async function runToolLoop(
     let roundOut = '';
 
     for (let attempt = 0; attempt < 4; attempt++) {
-      const blind =
-        pendingBlindNotice ||
-        isVisionRejected(resolved.method, resolved.model) ||
-        visionPolicy(resolved.method, resolved.model) === 'skip';
-      let roundMessages = blind ? stripImagesFromMessages(working) : working;
-      if (pendingImage || pendingBlindNotice) {
-        const shot = pendingImage;
-        pendingImage = null;
-        pendingBlindNotice = false;
-        roundMessages = roundMessages.concat(
-          blind
-            ? {
-                role: 'user',
-                content:
-                  'A screenshot of the screen was captured, but this model cannot see images. ' +
-                  'Describe what you would need instead; never claim to see the screen.',
-              }
-            : {
-                role: 'user',
-                content: [
-                  { type: 'text', text: "Screenshot of the user's screen, captured a moment ago:" },
-                  { type: 'image_url', image_url: { url: shot! } },
-                ],
-              },
-        );
+      const roundMessages = [...working];
+      if (pendingImages.length) {
+        if (opts?.allowToolImages?.() === false) throw new Error('VISION_PERMISSION_REVOKED');
+        roundMessages.push({
+          role: 'user',
+          content: [
+            { type: 'text', text: "Screenshot of the user's screen, captured a moment ago:" },
+            ...pendingImages.map(url => ({ type: 'image_url' as const, image_url: { url } })),
+          ],
+        });
       }
-      const roundHasImage = !blind && roundMessages.some((m) => hasImagePart(m));
+      if (roundMessages.some(hasImagePart) && visionPolicy(resolved.method, resolved.model) === 'skip') {
+        throw new Error('VISION_UNAVAILABLE');
+      }
 
       const roundPromptTokens = estimatePromptTokens(roundMessages);
       const roundMaxTokens = clampGenerationTokens(
@@ -1890,7 +1984,7 @@ export async function runToolLoop(
             messages: roundMessages,
             stream: true,
             ...(resolved.extraBody || {}),
-            max_tokens: roundMaxTokens,
+            [resolved.extraBody?.max_completion_tokens !== undefined ? 'max_completion_tokens' : 'max_tokens']: roundMaxTokens,
           };
           if (resolved.method === 'Local LLM') {
             (payload as any).n_predict = roundMaxTokens;
@@ -1902,19 +1996,13 @@ export async function runToolLoop(
               payload.tool_choice = 'auto';
             }
           }
-          const r = await fetchOpenAiSse(resolved.endpoint, headers, payload, roundCb, { method: resolved.method });
+          const r = await fetchOpenAiSse(resolved.endpoint, headers, requestSampling(payload, resolved.method, snapshot.useEndpointSamplers), roundCb, { method: resolved.method });
           roundOut = r.text;
           finalThought = r.thought || finalThought;
           calls = r.toolCalls ?? [];
         }
         break;
       } catch (err) {
-        if (attempt === 0 && roundHasImage && looksLikeVisionRejection(err)) {
-          markVisionRejected(resolved.method, resolved.model);
-          pendingBlindNotice = true;
-          console.warn('[chat] endpoint rejected the image part; retrying this round without it');
-          continue;
-        }
         if (looksLikeContextOverflow(err) && attempt < 3 && working.length > 2) {
 
 
@@ -1936,6 +2024,7 @@ export async function runToolLoop(
       }
     }
 
+    pendingImages.length = 0;
     if (longLoopStopped) break;
 
     if (calls.length === 0) {
@@ -1986,7 +2075,8 @@ export async function runToolLoop(
       onEvent?.onToolResult?.(rec);
       const shot = imageResultDataUrl(result);
       if (shot) {
-        pendingImage = shot;
+        if (opts?.allowToolImages?.() === false) throw new Error('VISION_PERMISSION_REVOKED');
+        pendingImages.push(shot);
         working.push({ role: 'tool', content: toolResultText(stripImageDataUrl(result)), tool_call_id: c.id });
         continue;
       }
@@ -2045,6 +2135,8 @@ export async function chatSendWithTools(
       onToolResult: opts?.onToolResult,
     },
     {
+      enabledTools: opts?.enabledTools,
+      allowToolImages: opts?.allowToolImages,
       approve: opts?.approveTool as ToolLoopOptions['approve'],
       onLongLoop: opts?.onLongToolLoop,
     },

@@ -11,6 +11,7 @@ export const COMPANION_DECISION_JSON_SCHEMA: Record<string, unknown> = {
       enum: ['speak', 'idle', 'micro_react', 'inner_thought', 'use_tool'],
       description: 'The single next action.',
     },
+    grounded_in: { type: 'array', items: { type: 'string' } },
     spoken_response: {
       type: 'string',
       description: 'Required only when action is speak: one or two sentences.',
@@ -50,10 +51,10 @@ export function getBrainResponseFormat(method: string): BrainResponseFormat | nu
     json_schema: { name: COMPANION_DECISION_SCHEMA_NAME, schema: COMPANION_DECISION_JSON_SCHEMA },
   };
 }
-export function buildAnthropicBrainOutputConfig(): Record<string, unknown> {
+export function buildAnthropicBrainOutputConfig(schema: Record<string, unknown> = COMPANION_DECISION_JSON_SCHEMA): Record<string, unknown> {
   return {
     output_config: {
-      format: { type: 'json_schema', schema: COMPANION_DECISION_JSON_SCHEMA },
+      format: { type: 'json_schema', schema },
     },
   };
 }
